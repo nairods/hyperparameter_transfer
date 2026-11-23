@@ -34,16 +34,22 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sweep", default="phase2_fixed")
     p.add_argument("--fp32", default="phase1_fp32")
+    p.add_argument("--precisions", default=None, help="comma-separated filter, e.g. ternary,binary")
+    p.add_argument("--arms", default="sp,mup,umup")
+    p.add_argument("--name", default=None, help="output folder under plots/ (default: --sweep)")
     a = p.parse_args()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from . import style
     style.apply()
-    out_dir = os.path.join(PROJECT_DIR, "plots", a.sweep)
+    out_dir = os.path.join(PROJECT_DIR, "plots", a.name or a.sweep)
     os.makedirs(out_dir, exist_ok=True)
 
     df = collect(a.sweep)
+    df = df[(df["tag"].fillna("") == "") & (df["arch"].fillna("mlp") == "mlp") & df.arm.isin(a.arms.split(","))]
+    if a.precisions:
+        df = df[df.precision.isin(a.precisions.split(","))]
     fp = collect(a.fp32)
     arms = [x for x in style.ARM_ORDER if x in set(df.arm)]
     keys = ["arm", "width", "precision", "scale_mode"]

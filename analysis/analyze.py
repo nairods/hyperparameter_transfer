@@ -14,7 +14,15 @@ import pandas as pd
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_COLS = ["arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs", "d_base",
-            "umup_input_lr", "readout_zero_init", "tag"]
+            "umup_input_lr", "readout_zero_init", "tag", "arch", "depth_scaling", "depth_base"]
+CACHE_VERSION = 2   # bump when collect() output columns change
+
+
+def arm_label(cfg):
+    """Analysis-level arm name: u-muP with the paper's input-LR rule gets its own label."""
+    if cfg.get("arm") == "umup" and cfg.get("umup_input_lr") == "fan_out":
+        return "umup_fo"
+    return cfg.get("arm")
 
 
 def collect(sweep):
@@ -22,10 +30,21 @@ def collect(sweep):
     if "," in sweep:
         parts = [collect(s) for s in sweep.split(",")]
         return pd.concat([p for p in parts if len(p)], ignore_index=True)
+    res_dir = os.path.join(PROJECT_DIR, "results", sweep)
+    cache = os.path.join(PROJECT_DIR, "results", f"{sweep}.csv")
+    if os.path.exists(cache) and os.path.isdir(res_dir) and os.path.getmtime(cache) > os.path.getmtime(res_dir):
+        df = pd.read_csv(cache, low_memory=False)
+        if "_cache_v" in df.columns and (df["_cache_v"] == CACHE_VERSION).all():
+            df["tag"] = df["tag"].fillna("")
+            return df
     rows = []
-    for f in glob.glob(os.path.join(PROJECT_DIR, "results", sweep, "*.json")):
+    for f in glob.glob(os.path.join(res_dir, "*.json")):
         r = json.load(open(f))
         row = {k: r["config"].get(k) for k in CFG_COLS}
+        row["arm"] = arm_label(r["config"])
+        row["arch"] = row.get("arch") or "mlp"
+        row["depth_scaling"] = row.get("depth_scaling") or "none"
+        row["umup_input_lr"] = row.get("umup_input_lr") or "const"
         row.update({k: r.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
                                           "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
                                           "max_train_loss", "test_loss", "test_acc", "final_val_auc",
@@ -40,6 +59,11 @@ def collect(sweep):
                 per_layer = np.mean(np.asarray(vals), axis=0)
                 for name, v in zip(tr["layers"], per_layer):
                     row[f"tr@{start}:{name.split('_', 2)[-1]}{name.split('_')[1]}"] = float(v)
+        for i, st in enumerate(r.get("final_stats") or []):
+            row[f"pre_rms_{i}"] = st["pre_rms"]
+            row[f"b_absmax_{i}"] = st["b_absmax"]
+            row[f"w_rms_{i}"] = st["w_rms"]
+            row[f"act_clip_{i}"] = st["act_clip_frac"]
         w_last = r["history"]["weights"][-1] if r["history"]["weights"] else None
         if w_last:
             for i, w in enumerate(w_last):
@@ -51,8 +75,8 @@ def collect(sweep):
         df.loc[bad, ["final_val_loss", "final_val_acc", "final_train_loss"]] = np.nan
         df = df.sort_values(["arm", "precision", "scale_mode", "width", "eta0", "seed"])
         df = df.reset_index(drop=True)
-        out = os.path.join(PROJECT_DIR, "results", f"{sweep}.csv")
-        df.to_csv(out, index=False)
+        df["_cache_v"] = CACHE_VERSION
+        df.to_csv(cache, index=False)
     return df
 
 

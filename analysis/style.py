@@ -5,8 +5,9 @@ import matplotlib as mpl
 WIDTH_RAMP = ["#86b6ef", "#6da7ec", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281",
               "#0d366b"]
 CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup"]
-ARM_LABEL = {"sp": "SP", "sp_sqrtD": r"SP, $\eta_0\sqrt{d_{base}/D}$", "mup": r"$\mu$P", "umup": r"u-$\mu$P"}
+ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo"]
+ARM_LABEL = {"sp": "SP", "sp_sqrtD": r"SP, $\eta_0\sqrt{d_{base}/D}$", "mup": r"$\mu$P", "umup": r"u-$\mu$P",
+             "umup_fo": r"u-$\mu$P, input $\eta/\sqrt{\rm fan_{out}}$"}
 PRECISION_ORDER = ["fp32", "fixed8", "fixed6", "fixed4", "fixed3", "fixed2", "ternary", "binary"]
 
 

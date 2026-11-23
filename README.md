@@ -15,6 +15,27 @@ Motivation: hyperparameter optimisation is expensive, especially when scanning m
 quantisation schemes, e.g. for FPGA deployment with hls4ml. If the LR transfers, it can be tuned once on
 a small FP32 proxy.
 
+### Key findings (so far)
+- **μP transfers the LR across width, also when quantised.**
+  - η0* is flat in width in FP32, at 8 and 4 bits, in both quantiser scale modes.
+  - Tuning at D=32 and training at D=2048 is within 0.05% test accuracy of re-tuning at every width, and wider is always better.
+  - Ternary/binary: roughly flat above D ≈ 64. With binary weights on the frozen grid, η0* drifts by about 1 octave between D=16–128 and D ≥ 256.
+- **Transfer across precision (FP32 → QAT) works for μP down to 4 bits, ternary and binary**, within about 0.5–1.4× of the FP32 η0*, which is roughly the noise level. It fails for W2A2 (`fixed2`).
+  - The main effect of quantisation is that the divergence edge moves about one octave lower, so a safety factor of about 0.7× on the FP32 LR is advisable.
+- **SP does not transfer** (η0* ∝ D^−0.4 in FP32, D^−0.5…−0.8 quantised). Reusing a small-width LR costs up to 0.85% test accuracy at D=2048 in 4-bit.
+- **u-μP transfers in FP32 but not under fixed-point quantisation.**
+  - Its η0* rises with width (up to D^+0.5), and its optimum moves down with fewer bits.
+  - Its unit scale is lost during training: there are no normalisation layers and no weight decay to hold it, and the input-layer weights and biases get a large LR.
+  - The u-μP paper's input-LR rule halves the drift in FP32 but makes width transfer worse.
+- **Finite width:** μP transfers down to D = 4 in FP32 and at 8 bits. At 4 bits and ternary/binary, targets below D ≈ 32–256 deviate.
+- **Depth needs depth-μP:** with branch multiplier and block LR × √(L_base/L), η0* is stable for 1–32 residual blocks. Without it, deep networks degrade and have no stable optimum.
+- **Practical recipe for hls4ml/QKeras models:**
+  - use μP;
+  - tune the LR once on a small FP32 proxy (D ≈ 32–64);
+  - use about 0.7× that value for ≤ 4-bit;
+  - re-tune for 2-bit and for very narrow targets;
+  - add depth-μP scaling for deep residual models.
+
 ---
 
 ## Contents
@@ -132,6 +153,10 @@ python -m analysis.phase2_summary               # Q2 summary: eta* vs width per 
 python -m analysis.precision                    # Q1: FP32 -> QAT at D = 64, 512
 python -m analysis.transfer_eval                # test acc / AUC vs width, time-to-threshold
 python -m analysis.finite_width                 # finite-width breakdown, source->target heatmaps
+python -m analysis.umup_fanout                  # u-muP input-LR rule: loss, quantisation penalty, scale drift
+python -m analysis.depth                        # depth transfer (residual MLP, depth-muP)
+python -m analysis.phase2_summary --sweep phase3_precision,phase4_extreme,phase5_small_width \
+    --precisions ternary,binary --fp32 phase1_fp32,phase5_small_width --name phase4_extreme
 ```
 Per-sweep summary tables are in `results/<sweep>.csv` (one row per run); the raw JSONs are not in git.
 
@@ -144,6 +169,11 @@ Per-sweep summary tables are in `results/<sweep>.csv` (one row per run); the raw
 | `phase3_precision` | fixed6/2, ternary, binary × latent/auto, D ∈ {64, 512}, 2 seeds | 2016 |
 | `phase5_small_width` | D ∈ {4, 8, 16}, FP32 (5 seeds) and fixed8/4 (3 seeds), 25 LRs | 4200 |
 | `transfer_eval` | η* tuned at D=32 vs own η*, D = 4…2048, test acc/AUC, half-epoch checkpoints | 912 |
+| `phase4_extreme` | ternary/binary × latent/auto, SP/μP/u-μP, D = 4…2048 (64/512 in phase3), 2–3 seeds | 5220 |
+| `phase6_umup_fanout` | u-μP with input LR η/√fan_out, FP32 (3 seeds) + fixed8/4 × latent/auto (2 seeds), D = 4…2048 | 2750 |
+| `phase7_depth` | residual MLP, D=128, L = 1…32 blocks; SP, μP, μP + depth-μP, u-μP + depth-μP; FP32 + fixed4 | 2040 |
+| `scale_stats` | μP / u-μP at their η* (D = 16…1024), logging end-of-training scale statistics | 32 |
+| extra seeds | 2 more seeds within ±2 octaves of each η* for phase2 (+1506), phase3 (+860), phase5 quantised (+644) | 3010 |
 
 ---
 
@@ -191,10 +221,12 @@ Each panel is a parametrisation and each curve a width (light = narrow, dark = w
 | slope of η0* vs D | SP | μP | u-μP |
 |---|---|---|---|
 | FP32 | −0.41 | −0.07 | 0.00 |
-| fixed8, frozen grid | −0.56 | −0.01 | +0.22 |
-| fixed8, auto | −0.56 | −0.07 | +0.02 |
-| fixed4, frozen grid | −0.77 | −0.11 | +0.26 |
-| fixed4, auto | −0.57 | +0.18 (flat from D ≥ 128) | +0.30 |
+| fixed8, frozen grid | −0.62 | −0.01 | +0.11 |
+| fixed8, auto | −0.61 | −0.04 | 0.00 |
+| fixed4, frozen grid | −0.78 | −0.04 | +0.25 |
+| fixed4, auto | −0.54 | +0.11 (flat from D ≥ 128) | +0.33 |
+
+(D = 32…2048, with 4 seeds near each optimum.)
 
 - **μP keeps transferring at 8 and 4 bits** (e.g. `plots/phase2_fixed/curves_final_val_loss_fixed4_latent.png`).
 - **SP's drift gets worse under quantisation.** Using the D=64 LR at D=2048 costs up to 0.025 in loss (fixed4, frozen grid).
@@ -206,7 +238,7 @@ Each panel is a parametrisation and each curve a width (light = narrow, dark = w
 
 The plot shows η0*(precision) / η0*(FP32) at D = 64 (solid) and 512 (dashed).
 - **μP:** the FP32 LR transfers to fixed8/6/4, ternary and binary within about 1.5×. At D=512 using it costs ≤ 0.0002 in loss.
-- **u-μP and SP (auto scale):** the optimum drops with the bit width. For u-μP at D=64 the ratio goes 0.61 → 0.48 → 0.19 for 8 → 6 → 4 bits. These need a precision-dependent correction.
+- **u-μP and SP (auto scale):** the optimum drops with the bit width. For u-μP at D=64 the ratio goes 0.80 → 0.45 → 0.15 for 8 → 6 → 4 bits; for SP at D=512 it goes 0.65 → 0.60 → 0.40. These need a precision-dependent correction.
 - **Quantisation mainly moves the divergence edge to smaller LR, about one octave** (`curves_D512_auto.png`), rather than moving the optimum.
 - **fixed2 (W2A2)** transfers for no parametrisation.
 
@@ -252,7 +284,7 @@ Test accuracy at D=2048 (transferred η*₃₂ / own η*):
 - **The checkpoints are half-epoch.** Times are measured inside the fixed 15-epoch cosine schedule.
 
 ### Finite-width effects: where does transfer break down? (`phase5_small_width`)
-LR grids at D = 4, 8, 16 (FP32 with 5 seeds, fixed8/4 with 3 seeds) extend the sweeps down to tiny networks. η0*(∞) is the geometric mean of η0* at D ≥ 512.
+LR grids at D = 4, 8, 16 extend the sweeps down to tiny networks: FP32 with 5 seeds, quantised with 3–5 seeds, ternary/binary from `phase4_extreme`. η0*(∞) is the geometric mean of η0* at D ≥ 512.
 
 ![](plots/finite_width/eta_ratio_vs_width.png)
 
@@ -262,22 +294,78 @@ Two widths are defined per parametrisation and precision. Each is the smallest w
 - **D_c (practical breakdown width):** below D_c, using the large-width η0*(∞) costs more than max(0.002, 2 × seed standard error) in val loss.
 - **D_η:** below D_η, η0* deviates from η0*(∞) by more than 0.5 octave + 2σ.
 
-| D_c (D_η) | SP | SP-√D | μP | u-μP |
-|---|---|---|---|---|
-| FP32 | 128 (256) | 4 (8) | **4 (4)** | 32 (4) |
-| fixed8, frozen grid | 512 (512) | – | **4 (4)** | 32 (32) |
-| fixed8, auto | 512 (512) | – | **4 (4)** | 256 (16) |
-| fixed4, frozen grid | 1024 (–) | – | **128 (4)** | 64 (64) |
-| fixed4, auto | 512 (512) | – | **128 (128)** | 128 (128) |
+| D_c (D_η) | SP | SP-√D | μP | u-μP | u-μP, input η/√fan_out |
+|---|---|---|---|---|---|
+| FP32 | 128 (256) | 4 (8) | **4 (4)** | 32 (4) | 8 (8) |
+| fixed8, frozen grid | 512 (512) | – | **4 (4)** | 16 (32) | 256 (512) |
+| fixed8, auto | 512 (512) | – | **4 (4)** | 4 (4) | 128 (64) |
+| fixed4, frozen grid | > 2048 | – | **128 (4)** | 64 (64) | 256 (64) |
+| fixed4, auto | 512 (512) | – | **32 (8)** | 128 (128) | 256 (128) |
+| ternary, frozen grid | 512 (> 2048) | – | **32** (> 2048) | 32 (128) | – |
+| ternary, auto | 256 (256) | – | **128 (64)** | 128 (128) | – |
+| binary, frozen grid | > 2048 | – | **256 (256)** | 256 (256) | – |
+| binary, auto | 128 (512) | – | **64 (128)** | 128 (128) | – |
+
+"> 2048" means even the widest pair fails the criterion. For μP ternary on the frozen grid, D_η fails only because D=2048 is 0.64 octave off; it costs < 0.002.
 
 - **μP transfers down to D = 4 in FP32 and at 8 bits.** Here "transfers" means the large-width η0* costs < 0.002 loss.
 - **There is a finite-width effect even in FP32, but it shows up as stability rather than as a moved optimum.** At D ≤ 8 the divergence edge moves to within about one octave of η0* (`plots/finite_width/curves_fp32.png`). Using η0*₃₂ at D=4 therefore costs 0.058 in loss, while η0* itself moves by less than 0.5 octave.
-- **At 4 bits the breakdown width rises to D ≈ 128 for μP and u-μP.** Below that, the optimal LR moves by up to 1–3 octaves (downwards for u-μP). Finite-width and finite-precision corrections compound: a 4-bit proxy model must be wider than an FP32 proxy.
+- **At 4 bits and below, the breakdown width rises to D ≈ 32–256.** Below that, the optimal LR moves by up to 1–3 octaves (downwards for u-μP). Finite-width and finite-precision corrections compound: a low-precision *target* must be wider than an FP32 one for transfer to hold.
+- **D_c is noise-sensitive** with 2–5 seeds: adding seeds moved μP fixed4-auto from 128 to 32, and u-μP fixed8-auto from 256 to 4. Read the table as a rough scale, not as exact values.
 - **SP never transfers:** its η0* drifts continuously, so the breakdown width is essentially the largest width.
 
 ![](plots/finite_width/transfer_heatmap_fixed4_latent.png)
 
-The heatmaps (`transfer_heatmap_*.png`) show the val-loss penalty (×10⁻³) for tuning at width s and training at width t. They answer "how small can the tuning proxy be?". For 4-bit μP, any proxy with s ≥ 16 transfers to targets t ≥ 128 within 0.002. Tuning u-μP on a small proxy costs 0.003–0.015 at large widths.
+The heatmaps (`transfer_heatmap_*.png`) show the val-loss penalty (×10⁻³) for tuning at width s and training at width t. They answer "how small can the tuning proxy be?". For 4-bit μP, any proxy with s ≥ 8 transfers to targets t ≥ 32 within 0.002, and only the tiny targets (t = 4–16) pay. Tuning u-μP on a small proxy (s = 4–32) costs 0.003–0.011 at large widths.
+
+### Ternary and binary weights across width (`phase4_extreme`)
+![](plots/phase4_extreme/summary_eta_star_vs_width.png)
+
+Hidden layers are ternary/binary; input/output layers and activations are 8-bit. Slopes are fitted over D = 4…2048, so they are dominated by the small widths.
+- **μP:** roughly flat above D ≈ 64. With the auto scale it matches the FP32 optimum from D ≈ 128 on. Binary on the frozen grid needs about 1 octave higher η0* at D=16–128 than at D ≥ 256.
+- **u-μP:** η0* rises steeply up to D ≈ 256, then flattens (slope +0.25…+0.5).
+- **SP:** drifts down as in FP32.
+
+### u-μP with the paper's input-LR rule (`phase6_umup_fanout`)
+Here the input layer uses LR η/√fan_out (u-μP paper) instead of a width-independent LR.
+
+![](plots/umup_fanout/summary_eta_star_vs_width.png)
+
+| slope of η0* vs D (D = 4…2048) | μP | u-μP | u-μP, input η/√fan_out |
+|---|---|---|---|
+| fixed8, frozen grid | +0.01 | +0.22 | +0.34 |
+| fixed8, auto | 0.00 | +0.09 | +0.22 |
+| fixed4, frozen grid | +0.11 | +0.36 | +0.36 |
+| fixed4, auto | +0.15 | +0.32 | +0.31 |
+
+- **Width transfer gets worse.** The input layer's LR now shrinks with width, so wide networks need a larger η0 (η0* drifts up even in FP32).
+- **Quantisation penalty is slightly lower at large width** (`quant_penalty_vs_width.png`), with differences < 0.01 for D ≥ 64.
+- **Scale drift at the optimum** (`scale_stats_vs_width.png`):
+
+  | | hidden pre-activation RMS (FP32) | max \|bias\| (FP32) | activations clipped (fixed4) |
+  |---|---|---|---|
+  | μP | 3–4 | 1.4–2 | 2–5% |
+  | u-μP | 14–18 | 9–28 | 11–17% |
+  | u-μP, input η/√fan_out | 7–10 | 5–26 | 10–15% |
+
+  The rule halves the drift in FP32 but not under 4-bit, where biases grow even larger. The remaining causes are the full-η0 bias LR and the absence of normalisation / weight decay, which the u-μP paper lists as prerequisites.
+
+### Depth (`phase7_depth`)
+Residual MLP at width 128: `16 → D`, then L blocks `h ← h + a·W φ(h)`, then readout from φ(h). Variants:
+- **SP and μP without depth scaling** (a = 1);
+- **μP and u-μP with depth-μP:** a and the block LR both × √(L_base/L), with L_base = 2.
+
+![](plots/depth/curves_fp32.png)
+![](plots/depth/best_loss_vs_depth.png)
+
+| penalty using η0*(L=2) at L=32 | SP | μP | μP + depth-μP | u-μP + depth-μP |
+|---|---|---|---|---|
+| FP32 | 0.058 | 0.047 | **0.000** | 0.0002 |
+| fixed4, frozen grid | 0.047 | 0.021 | 0.0006 | **0.000** |
+
+- **Without depth scaling,** 16–32-block networks get worse (best val loss 0.629 → 0.658 in FP32), and the LR curves lose their optimum.
+- **With depth-μP,** η0* is constant from 1 to 32 blocks (μP: 0.0074–0.0096 in FP32), and depth never hurts.
+- **At 4 bits,** u-μP + depth-μP is the most stable variant (penalty ≤ 0.0015 at every depth).
 
 ---
 
@@ -304,7 +392,8 @@ Thresholds used for the time-to-threshold study:
 
 ## Caveats
 - **η0* noise is about ±0.5 octave**, partly from basins being flat on this dataset. At D=64, SP and μP are the identical network, but multi-threaded TF is not bit-reproducible, and their quantised η0* differ by up to 0.5 octave. Smaller shifts are not significant.
-- **u-μP leaves unit scale during training.** At η0* ≈ 0.2 (D=64) the hidden pre-activation RMS is about 13, biases reach about ±20 and input weights reach RMS about 7. Fixed-range quantisers therefore cost u-μP more than μP. A likely contributor is our width-independent input LR (the u-μP paper uses η/√fan_out; ablation flag available).
+- **u-μP leaves unit scale during training.** At η0* ≈ 0.2 (D=64) the hidden pre-activation RMS is about 13–17, biases reach about ±20 and input weights reach RMS about 7. Fixed-range quantisers therefore cost u-μP more than μP. The paper's input-LR rule (`phase6_umup_fanout`) only halves this in FP32. The u-μP results assume no normalisation layers and no weight decay; with those, u-μP may behave differently.
+- **Only the LR is transferred.** Initialisation scale, multipliers, weight decay, batch size and schedule are fixed. The study uses one dataset, small MLPs/ResMLPs and Adam.
 - **`fixed2` is W2A2; `ternary`/`binary` are weight-only with 8-bit activations.** They are different regimes, not a bit-width ranking.
 - **Time-to-threshold** is measured inside the fixed 15-epoch cosine schedule.
 
@@ -320,10 +409,12 @@ hpt/            core package
   model.py         MLP builder
   train.py         one training run -> JSON (CLI)
   coord_check.py   forward/backward coordinate checks
-sweeps/         make_sweep.py (LR grids), make_transfer_eval.py (performance runs)
+sweeps/         make_sweep.py (LR grids), make_transfer_eval.py (performance runs),
+                make_extra_seeds.py (seeds near the optimum), make_scale_stats.py
 configs/        sweep definitions (JSON)
 condor/         HTCondor launcher (run.sh), submit.sh, sweep.sub, site.env.example
-analysis/       analyze.py, phase2_summary.py, precision.py, transfer_eval.py, finite_width.py, style.py
+analysis/       analyze.py, phase2_summary.py, precision.py, transfer_eval.py, finite_width.py,
+                umup_fanout.py, depth.py, style.py
 results/        per-sweep summary CSVs (raw per-run JSONs are not tracked)
 plots/          all figures
 tests/          pytest unit tests

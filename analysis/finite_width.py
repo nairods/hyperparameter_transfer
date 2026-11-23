@@ -26,17 +26,23 @@ import pandas as pd
 from .analyze import PROJECT_DIR, collect, optimum_table, plot_curves
 
 SETTINGS = [("fp32", "latent"), ("fixed8", "latent"), ("fixed8", "auto"), ("fixed4", "latent"),
-            ("fixed4", "auto")]
+            ("fixed4", "auto"), ("ternary", "latent"), ("ternary", "auto"), ("binary", "latent"),
+            ("binary", "auto")]
+SWEEPS = ["phase1_fp32", "phase2_fixed", "phase3_precision", "phase4_extreme", "phase5_small_width",
+          "phase6_umup_fanout"]
 LARGE = (512, 1024, 2048)
 BAND = 0.5      # octaves
 PEN_TOL = 0.002  # val-loss tolerance (~ gain from doubling the width at D=1024)
 
 
 def load():
-    fp = collect("phase1_fp32,phase5_small_width")
-    q = collect("phase2_fixed,phase5_small_width")
-    df = pd.concat([fp[fp.precision == "fp32"], q[q.precision != "fp32"]], ignore_index=True)
-    return df[df["tag"].fillna("") == ""]
+    """All LR-sweep runs of the standard MLP (no tagged evaluation runs, no residual nets)."""
+    df = collect(",".join(SWEEPS))
+    df = df[(df["tag"].fillna("") == "") & (df["arch"].fillna("mlp") == "mlp")]
+    keep = pd.Series(False, index=df.index)
+    for prec, mode in SETTINGS:
+        keep |= (df.precision == prec) & ((df.scale_mode == mode) | (prec == "fp32"))
+    return df[keep]
 
 
 def nearest(etas, target):
@@ -120,8 +126,13 @@ def plot_ratio(all_tabs, out):
     from . import style
     style.apply()
     settings = [s for s in SETTINGS if s in all_tabs]
-    fig, axes = plt.subplots(1, len(settings), figsize=(3.9 * len(settings), 3.7), sharey=True, squeeze=False)
-    for ax, s in zip(axes[0], settings):
+    ncol = min(3, len(settings))
+    nrow = math.ceil(len(settings) / ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(5.0 * ncol, 3.6 * nrow), sharey=True, sharex=True,
+                             squeeze=False)
+    for ax in axes.flat[len(settings):]:
+        ax.set_visible(False)
+    for ax, s in zip(axes.flat, settings):
         tab = all_tabs[s]
         ax.axhspan(-BAND, BAND, color="#e4e3df", alpha=0.7, lw=0)
         ax.axhline(0, color="#52514e", lw=0.8)
@@ -130,7 +141,7 @@ def plot_ratio(all_tabs, out):
             if t.empty:
                 continue
             c = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
-            off = 1 + 0.04 * (i - 1.5)
+            off = 1 + 0.04 * (i - 2)
             dc = t["D_c"].iloc[0]
             dc = int(dc) if pd.notna(dc) else None
             ax.errorbar(t.width * off, t.log2_ratio, yerr=t.log2_std.fillna(0), marker="o", ms=4, capsize=2,
@@ -141,7 +152,8 @@ def plot_ratio(all_tabs, out):
         ax.set_title("FP32" if s[0] == "fp32" else f"{s[0]}, scale '{s[1]}'")
         ax.set_xlabel("width D")
         ax.legend(fontsize=6.5, loc="best")
-    axes[0, 0].set_ylabel(r"$\log_2(\eta_0^*(D) / \eta_0^*(\infty))$  [octaves]")
+    for r in range(nrow):
+        axes[r, 0].set_ylabel(r"$\log_2(\eta_0^*(D) / \eta_0^*(\infty))$  [octaves]")
     fig.suptitle(r"Finite-width deviation of the optimal LR; $\eta^*(\infty)$ = geo. mean of $\eta^*$ at "
                  r"D$\geq$512; band = $\pm$0.5 octave (noise); dotted = $D_c$ (below it, using "
                  r"$\eta^*(\infty)$ costs > 0.002 val loss)", fontsize=9)
