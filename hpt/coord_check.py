@@ -41,16 +41,18 @@ def rms(x):
     return float(np.sqrt(np.mean(np.square(x))))
 
 
-def run(arm, width, precision, scale_mode, eta0, steps, X, Y, seed=0, batch=1024):
+def run(arm, width, precision, scale_mode, eta0, steps, X, Y, seed=0, batch=1024, mup_readout="base",
+        adam_eps=1e-14):
     import tensorflow as tf
     from .model import build_mlp
     tf.random.set_seed(seed)
-    model, _ = build_mlp(arm, width, precision=precision, scale_mode=scale_mode, seed=seed)
+    model, _ = build_mlp(arm, width, precision=precision, scale_mode=scale_mode, seed=seed,
+                         mup_readout=mup_readout)
     layers = model.dense_layers
     groups = {}
     for v in model.trainable_variables:
         groups.setdefault(float(v.lr_mult), []).append(v)
-    opts = [(tf.keras.optimizers.Adam(eta0 * m), vs) for m, vs in groups.items()]
+    opts = [(tf.keras.optimizers.Adam(eta0 * m, epsilon=adam_eps), vs) for m, vs in groups.items()]
     allv = [v for _, vs in opts for v in vs]
     kernels = [l.kernel for l in layers]
     xe = tf.constant(X[:4096])
@@ -100,7 +102,10 @@ def main():
     p.add_argument("--arms", default="sp,sp_sqrtD,mup,umup")
     p.add_argument("--steps", type=int, default=10)
     p.add_argument("--seeds", type=int, default=2)
-    p.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "plots", "coord_check"))
+    p.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "plots", "coord_check_v2"))
+    p.add_argument("--mup-readout", default="base", choices=["base", "legacy"])
+    p.add_argument("--adam-eps", type=float, default=1e-14,
+                   help="v2 default; the v1 plots in plots/coord_check used Keras' default 1e-7")
     a = p.parse_args()
     import matplotlib
     matplotlib.use("Agg")
@@ -118,7 +123,8 @@ def main():
     roles = ["input", "hidden", "hidden", "output"]
     res = {}
     for arm in arms:
-        res[arm] = {w: [run(arm, w, a.precision, a.scale_mode, DEFAULT_ETA[arm], a.steps, X, Y, seed=s)
+        res[arm] = {w: [run(arm, w, a.precision, a.scale_mode, DEFAULT_ETA[arm], a.steps, X, Y, seed=s,
+                            mup_readout=a.mup_readout, adam_eps=a.adam_eps)
                         for s in range(a.seeds)] for w in widths}
         print(arm, "done", flush=True)
     steps_show = [1, 2, 5, a.steps]

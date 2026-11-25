@@ -62,13 +62,15 @@ class ResMLP(tf.keras.Model):
 
 
 def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_base=64, seed=0,
-                 n_in=16, n_out=5, umup_input_lr="const", depth_scaling="none", depth_base=2):
+                 n_in=16, n_out=5, umup_input_lr="const", depth_scaling="none", depth_base=2,
+                 mup_readout="base"):
     from .parametrization import TensorRule
     f = math.sqrt(depth_base / depth) if depth_scaling == "sqrt" else 1.0
     shapes = [("input", n_in, width)] + [("hidden", width, width)] * depth + [("output", width, n_out)]
     layers, info, act_qs = [], [], []
     for i, (role, fan_in, fan_out) in enumerate(shapes):
-        rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr)
+        rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr,
+                               mup_readout=mup_readout)
         if role == "hidden" and f != 1.0:   # depth-muP: LR of block weights x sqrt(L_base/L)
             rule = TensorRule(rule.init_std, rule.multiplier, rule.lr_mult * f, rule.bias_lr_mult * f)
         ref_fan_in = fan_in if role == "input" else d_base
@@ -87,13 +89,14 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
 
 
 def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base=64, seed=0,
-              n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None):
+              n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None,
+              mup_readout="base"):
     """calib: optional list (one per dense layer) of {"kernel", "bias", "acts"} from a trained FP32
     model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges."""
     layers, info, act_qs = [], [], []
     for i, (role, fan_in, fan_out) in enumerate(layer_shapes(width, depth, n_in, n_out)):
         rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr,
-                               readout_zero_init)
+                               readout_zero_init, mup_readout=mup_readout)
         # the latent grid is frozen at the base width: reference std of the stored kernel at d_base
         ref_fan_in = fan_in if role == "input" else d_base
         ref_rule = get_tensor_rule(arm, role, ref_fan_in, fan_out if role == "output" else d_base,

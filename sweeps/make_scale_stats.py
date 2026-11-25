@@ -32,7 +32,7 @@ def main():
                 for seed in (0, 1):
                     runs.append({"arm": arm, "width": w, "precision": prec, "scale_mode": mode,
                                  "eta0": float(f"{o.eta_star.iloc[0]:.6g}"), "seed": seed, "epochs": 15,
-                                 "tag": "scale_stats"})
+                                 "tag": "scale_stats", "adam_eps": 1e-8, "mup_readout": "legacy"})
     write_jobs("scale_stats", runs)
 
 

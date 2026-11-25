@@ -24,13 +24,14 @@ SETTINGS = ([("fp32", "latent", a) for a in ("sp", "sp_sqrtD", "mup", "umup")] +
              for a in ("sp", "mup", "umup")])
 FP32_SWEEPS = "phase1_fp32,phase5_small_width"
 QUANT_SWEEPS = "phase2_fixed,phase5_small_width"
+V1_SETTINGS = {"adam_eps": 1e-8, "mup_readout": "legacy"}
 
 
-def optimal_lrs():
+def optimal_lrs(fp32_sweeps=FP32_SWEEPS, quant_sweeps=QUANT_SWEEPS):
     """DataFrame (arm, width, precision, scale_mode, eta_star) from all LR sweeps."""
     import pandas as pd
     tabs = []
-    for sweeps in (FP32_SWEEPS, QUANT_SWEEPS):
+    for sweeps in (fp32_sweeps, quant_sweeps):
         df = collect(sweeps)
         df = df[df["tag"].fillna("") == ""]
         tabs.append(optimum_table(df, ["arm", "width", "precision", "scale_mode"]))
@@ -38,7 +39,7 @@ def optimal_lrs():
     return opt.drop_duplicates(["arm", "width", "precision", "scale_mode"])
 
 
-def runs(opt, source_width, seeds, epochs, evals_per_epoch):
+def runs(opt, source_width, seeds, epochs, evals_per_epoch, extra=None):
     missing = []
     for prec, mode, arm in SETTINGS:
         o = opt[(opt.arm == arm) & (opt.precision == prec) & (opt.scale_mode == mode)]
@@ -57,7 +58,8 @@ def runs(opt, source_width, seeds, epochs, evals_per_epoch):
                 for seed in seeds:
                     yield {"arm": arm, "width": width, "precision": prec, "scale_mode": mode,
                            "eta0": float(f"{e:.6g}"), "seed": seed, "epochs": epochs,
-                           "evals_per_epoch": evals_per_epoch, "eval_test": True, "tag": tag}
+                           "evals_per_epoch": evals_per_epoch, "eval_test": True, "tag": tag,
+                           **(extra or {})}
     if missing:
         print(f"skipped (no fitted eta* yet): {len(missing)} entries, e.g. {missing[:4]}")
 
@@ -69,10 +71,16 @@ def main():
     p.add_argument("--epochs", type=int, default=15)
     p.add_argument("--evals-per-epoch", type=int, default=2)
     p.add_argument("--sweep", default="transfer_eval")
+    p.add_argument("--fp32-sweeps", default=FP32_SWEEPS, help="LR sweeps the FP32 eta* are fitted from")
+    p.add_argument("--quant-sweeps", default=QUANT_SWEEPS, help="LR sweeps the quantised eta* come from")
+    p.add_argument("--version", default=None, choices=["v1", "v2"],
+                   help="training settings (default: v2 if the sweep name starts with v2_)")
     a = p.parse_args()
-    opt = optimal_lrs()
+    version = a.version or ("v2" if a.sweep.startswith("v2_") else "v1")
+    opt = optimal_lrs(a.fp32_sweeps, a.quant_sweeps)
     seeds = [int(s) for s in a.seeds.split(",")]
-    write_jobs(a.sweep, list(runs(opt, a.source_width, seeds, a.epochs, a.evals_per_epoch)))
+    write_jobs(a.sweep, list(runs(opt, a.source_width, seeds, a.epochs, a.evals_per_epoch,
+                                  V1_SETTINGS if version == "v1" else None)))
 
 
 if __name__ == "__main__":

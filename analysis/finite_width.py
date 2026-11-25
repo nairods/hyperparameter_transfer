@@ -35,9 +35,9 @@ BAND = 0.5      # octaves
 PEN_TOL = 0.002  # val-loss tolerance (~ gain from doubling the width at D=1024)
 
 
-def load():
+def load(sweeps=None):
     """All LR-sweep runs of the standard MLP (no tagged evaluation runs, no residual nets)."""
-    df = collect(",".join(SWEEPS))
+    df = collect(sweeps or ",".join(SWEEPS))
     df = df[(df["tag"].fillna("") == "") & (df["arch"].fillna("mlp") == "mlp")]
     keep = pd.Series(False, index=df.index)
     for prec, mode in SETTINGS:
@@ -199,9 +199,14 @@ def plot_heat(heat, setting, out, vmax=0.02):
 
 
 def main():
-    out_dir = os.path.join(PROJECT_DIR, "plots", "finite_width")
+    import argparse
+    p = argparse.ArgumentParser()
+    p.add_argument("--sweeps", default=None, help="comma-separated LR sweeps (default: the v1 phases)")
+    p.add_argument("--name", default="finite_width", help="output folder under plots/")
+    a = p.parse_args()
+    out_dir = os.path.join(PROJECT_DIR, "plots", a.name)
     os.makedirs(out_dir, exist_ok=True)
-    df = load()
+    df = load(a.sweeps)
     all_tabs, summary = {}, []
     for prec, mode in SETTINGS:
         g = df[(df.precision == prec) & (df.scale_mode == mode)]

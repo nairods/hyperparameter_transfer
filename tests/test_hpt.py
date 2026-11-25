@@ -131,3 +131,28 @@ def test_new_keys_keep_run_ids():
               if k not in ("range_mode", "tag", "arch", "depth_scaling", "depth_base")}
     assert run_id(cfg) == run_id(legacy)
     assert run_id({**cfg, "arch": "resmlp"}) != run_id(cfg)
+
+
+def test_mup_readout_scales_as_one_over_width():
+    """v2 muP readout: effective std (stored std x multiplier) = sqrt(d_base)/D, i.e. ~1/D, and muP == SP
+    at the base width. The legacy (v1) readout scaled as D^(-3/2)."""
+    for D in (64, 256, 2048):
+        r = get_tensor_rule("mup", "output", D, 5, D, 64)
+        assert r.init_std * r.multiplier == pytest.approx(math.sqrt(64) / D)
+        assert r.init_std == pytest.approx(1 / 8) and r.lr_mult == 1.0
+        old = get_tensor_rule("mup", "output", D, 5, D, 64, mup_readout="legacy")
+        assert old.init_std * old.multiplier == pytest.approx(64 / D ** 1.5)
+    assert get_tensor_rule("mup", "output", 64, 5, 64, 64) == get_tensor_rule("sp", "output", 64, 5, 64, 64)
+
+
+def test_v2_settings_change_run_ids_but_v1_ids_stay():
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    v1 = parse_args(["--arm", "mup", "--width", "256", "--eta0", "0.008", "--adam-eps", "1e-8",
+                     "--mup-readout", "legacy"])
+    cfg1 = {k: getattr(v1, k) for k in CONFIG_KEYS}
+    legacy = {k: v for k, v in cfg1.items()
+              if k not in ("range_mode", "tag", "arch", "depth_scaling", "depth_base", "mup_readout")}
+    assert run_id(cfg1) == run_id(legacy)
+    v2 = parse_args(["--arm", "mup", "--width", "256", "--eta0", "0.008"])
+    assert v2.adam_eps == 1e-14 and v2.mup_readout == "base"
+    assert run_id({k: getattr(v2, k) for k in CONFIG_KEYS}) != run_id(cfg1)

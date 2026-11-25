@@ -14,8 +14,9 @@ import pandas as pd
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_COLS = ["arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs", "d_base",
-            "umup_input_lr", "readout_zero_init", "tag", "arch", "depth_scaling", "depth_base"]
-CACHE_VERSION = 2   # bump when collect() output columns change
+            "umup_input_lr", "readout_zero_init", "tag", "arch", "depth_scaling", "depth_base",
+            "adam_eps", "mup_readout"]
+CACHE_VERSION = 3   # bump when collect() output columns change
 
 
 def arm_label(cfg):
@@ -45,6 +46,7 @@ def collect(sweep):
         row["arch"] = row.get("arch") or "mlp"
         row["depth_scaling"] = row.get("depth_scaling") or "none"
         row["umup_input_lr"] = row.get("umup_input_lr") or "const"
+        row["mup_readout"] = row.get("mup_readout") or "legacy"   # v1 runs predate the option
         row.update({k: r.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
                                           "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
                                           "max_train_loss", "test_loss", "test_acc", "final_val_auc",

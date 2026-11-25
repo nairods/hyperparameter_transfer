@@ -1,0 +1,166 @@
+{
+  "sweep": "v2_ablation_fp32",
+  "grid": {
+    "arm": [
+      "mup"
+    ],
+    "mup_readout": [
+      "base"
+    ],
+    "adam_eps": [
+      1e-08
+    ],
+    "width": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048
+    ],
+    "precision": [
+      "fp32"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0,
+      1,
+      2
+    ]
+  },
+  "eta0": {
+    "mup": {
+      "center": 0.0078125,
+      "k_min": -10,
+      "k_max": 10,
+      "step": 0.5
+    }
+  },
+  "fixed": {
+    "epochs": 15
+  },
+  "extra_grids": [
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "mup_readout": [
+          "base"
+        ],
+        "adam_eps": [
+          1e-08
+        ],
+        "width": [
+          4,
+          8,
+          16
+        ],
+        "precision": [
+          "fp32"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      },
+      "eta0": {
+        "mup": {
+          "center": 0.0078125,
+          "k_min": -12,
+          "k_max": 12,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "mup_readout": [
+          "legacy"
+        ],
+        "adam_eps": [
+          1e-14
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048
+        ],
+        "precision": [
+          "fp32"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1,
+          2
+        ]
+      },
+      "eta0": {
+        "mup": {
+          "center": 0.0078125,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "mup_readout": [
+          "legacy"
+        ],
+        "adam_eps": [
+          1e-14
+        ],
+        "width": [
+          4,
+          8,
+          16
+        ],
+        "precision": [
+          "fp32"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ]
+      },
+      "eta0": {
+        "mup": {
+          "center": 0.0078125,
+          "k_min": -12,
+          "k_max": 12,
+          "step": 0.5
+        }
+      }
+    }
+  ]
+}

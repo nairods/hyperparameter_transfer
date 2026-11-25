@@ -35,11 +35,12 @@ class TensorRule:
 
 
 def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
-                    umup_input_lr="const", readout_zero_init=False):
+                    umup_input_lr="const", readout_zero_init=False, mup_readout="base"):
     """Return the TensorRule for one dense layer.
 
     umup_input_lr: "const" (muP / muS style, default) or "fan_out" (u-muP paper's eta/sqrt(fan_out)).
     readout_zero_init: zero-initialise the output kernel (TP-V recommendation) in mup / umup.
+    mup_readout: "base" (default, muP-correct readout std 1/sqrt(d_base)) or "legacy" (v1: 1/sqrt(D)).
     """
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; choose from {ARMS}")
@@ -57,7 +58,15 @@ def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
             return TensorRule(1.0 / math.sqrt(fan_in), 1.0, 1.0, 1.0)
         if role == "hidden":
             return TensorRule(gain / math.sqrt(fan_in), 1.0, d_base / fan_in, 1.0)
-        std = 0.0 if readout_zero_init else 1.0 / math.sqrt(fan_in)
+        # readout: multiplier d_base/D and a width-independent stored std 1/sqrt(d_base), so the
+        # effective readout weights scale as 1/D (muP). "legacy" (v1 results) used std 1/sqrt(D),
+        # i.e. effective weights ~ D^(-3/2).
+        if readout_zero_init:
+            std = 0.0
+        elif mup_readout == "legacy":
+            std = 1.0 / math.sqrt(fan_in)
+        else:
+            std = 1.0 / math.sqrt(d_base)
         return TensorRule(std, d_base / fan_in, 1.0, 1.0)
 
     # umup
