@@ -15,14 +15,15 @@ Motivation: hyperparameter optimisation is expensive, especially when scanning m
 quantisation schemes, e.g. for FPGA deployment with hls4ml. If the LR transfers, it can be tuned once on
 a small FP32 proxy.
 
-### Key findings (so far)
+### Key findings
+These hold for both the original (v1) and the corrected (v2) settings; see the v2 section below.
 - **μP transfers the LR across width, also when quantised.**
   - η0* is flat in width in FP32, at 8 and 4 bits, in both quantiser scale modes.
-  - Tuning at D=32 and training at D=2048 is within 0.05% test accuracy of re-tuning at every width, and wider is always better.
+  - Tuning at D=32 and training at D=2048 is within 0.05% test accuracy of re-tuning at every width (v2: ≤ 0.04%), and wider is always better.
   - Ternary/binary: roughly flat above D ≈ 64. With binary weights on the frozen grid, η0* drifts by about 1 octave between D=16–128 and D ≥ 256.
 - **Transfer across precision (FP32 → QAT) works for μP down to 4 bits, ternary and binary**, within about 0.5–1.4× of the FP32 η0*, which is roughly the noise level. It fails for W2A2 (`fixed2`).
   - The main effect of quantisation is that the divergence edge moves about one octave lower, so a safety factor of about 0.7× on the FP32 LR is advisable.
-- **SP does not transfer** (η0* ∝ D^−0.4 in FP32, D^−0.5…−0.8 quantised). Reusing a small-width LR costs up to 0.85% test accuracy at D=2048 in 4-bit.
+- **SP does not transfer** (η0* ∝ D^−0.4 in FP32, D^−0.5…−0.8 quantised). Reusing a small-width LR costs up to 0.9% (v1) / 1.4% (v2) test accuracy at D=2048 when quantised.
 - **u-μP transfers in FP32 but not under fixed-point quantisation.**
   - Its η0* rises with width (up to D^+0.5), and its optimum moves down with fewer bits.
   - Its unit scale is lost during training: there are no normalisation layers and no weight decay to hold it, and the input-layer weights and biases get a large LR.
@@ -35,6 +36,73 @@ a small FP32 proxy.
   - use about 0.7× that value for ≤ 4-bit;
   - re-tune for 2-bit and for very narrow targets;
   - add depth-μP scaling for deep residual models.
+
+### v2: corrected μP readout and Adam ε
+After review, two settings were corrected. All core studies were rerun with them (sweeps `v2_*`); the earlier results are kept as **v1**.
+1. **μP readout initialisation.**
+   - v1 used stored std 1/√D together with the readout multiplier d_base/D. The effective readout weights then scale as D^(−3/2), while μP prescribes 1/D.
+   - v2 uses std 1/√d_base, constant in width, so the effective weights scale ∝ 1/D. This is still identical to SP at D = d_base, and the frozen quantisation grid is unchanged.
+   - `--mup-readout legacy` reproduces v1.
+2. **Adam ε:** 1e-8 → **1e-14**, which is negligible. μP/u-μP gradients reach 1e-4…1e-6 at D=2048.
+
+**Effect: none on the conclusions for D ≥ 16; a gain at tiny widths.**
+
+**Slope of log₂ η0* vs log₂ D (D = 32…2048), v1 → v2** (`plots/v2_comparison/`):
+
+| | SP | μP | u-μP |
+|---|---|---|---|
+| FP32 | −0.41 → −0.41 | −0.07 → −0.06 | 0.00 → −0.01 |
+| fixed8, frozen grid | −0.62 → −0.64 | −0.01 → 0.00 | +0.11 → +0.12 |
+| fixed8, auto | −0.61 → −0.60 | −0.04 → −0.04 | 0.00 → −0.03 |
+| fixed4, frozen grid | −0.78 → −0.80 | −0.04 → −0.01 | +0.25 → +0.26 |
+| fixed4, auto | −0.54 → −0.59 | +0.11 → +0.12 | +0.33 → +0.33 |
+
+![](plots/v2_comparison/eta_star_v1_vs_v2.png)
+
+**FP32 μP ablation** (`v2_ablation_fp32`, `plots/v2_comparison/ablation_mup_fp32.png`) changes one correction at a time:
+
+| | v1 | readout fix only | ε fix only | v2 (both) |
+|---|---|---|---|---|
+| η0* deviation from η0*(∞), D=32 | +0.47 oct | +0.36 | +0.24 | +0.42 |
+| best val loss, D=2048 | 0.6257 | 0.6258 | 0.6259 | 0.6259 |
+| best val loss, D=4 | 0.788 | 0.754 | 0.785 | 0.762 |
+| penalty of η0*(D=32) at D=4 | 0.058 | 0.022 | 0.027 | 0.019 |
+
+- **For D ≥ 16 all four variants transfer equally well:** the penalty of using η0*(D=32) is ≤ 0.0007, apart from one 0.003 point (readout fix only, D=8).
+- **The readout fix improves the tiniest networks** (D = 4–8).
+- **ε has no measurable effect on its own.**
+- **Coordinate check** (`plots/coord_check_v2/`): μP's output layer is now flat in width from step 2 on. The remaining step-1 decline is smaller than in v1 (about 3.5× vs 6.5× from D=4 to 2048).
+- **SP's FP32 results are unchanged** (its readout is unaffected), which confirms that the ε change alone does not shift results.
+
+**v2 headline results:**
+- **Test accuracy at D=2048** (`plots/v2_transfer_eval/`), η0* transferred from D=32 / each width's own η0*:
+
+  | | SP | μP | u-μP |
+  |---|---|---|---|
+  | FP32 | 77.19 / 77.34 | **77.37 / 77.38** | 77.30 / 77.31 |
+  | fixed8, frozen grid | 76.49 / 77.33 | **77.38 / 77.37** | 77.09 / 77.10 |
+  | fixed8, auto | 75.94 / 77.29 | **77.37 / 77.40** | 77.27 / 77.25 |
+  | fixed4, frozen grid | 76.64 / 77.07 | **77.28 / 77.24** | 76.90 / 77.05 |
+  | fixed4, auto | 76.51 / 77.16 | **77.24 / 77.26** | 77.09 / 77.15 |
+
+- **Epochs to reach 76.9% validation accuracy at D=2048** (η0* from D=32):
+  - μP: 4.5–7;
+  - u-μP: 6–10.5;
+  - SP: 9 in FP32, and never within 15 epochs when quantised.
+- **Breakdown widths D_c (D_η)** (`plots/v2_finite_width/`):
+
+  | | SP | μP | u-μP |
+  |---|---|---|---|
+  | FP32 | 128 (256) | **4 (4)** | 4 (4) |
+  | fixed8, frozen grid | 512 (512) | **16 (4)** | 32 (32) |
+  | fixed8, auto | 256 (512) | **8 (4)** | 16 (16) |
+  | fixed4, frozen grid | 1024 (512) | **64 (32)** | 32 (32) |
+  | fixed4, auto | 1024 (> 2048) | **128 (16)** | 128 (128) |
+
+  Between v1 and v2 these move by factors 2–4 in both directions, which is consistent with seed noise.
+- **Other v2 plots:** `plots/v2_phase1_fp32/` (FP32 transfer curves) and `plots/v2_phase2_fixed/` (η0* and transition rates vs width at 8/4 bits).
+
+The detailed sections under **Results** below show the v1 runs. For D ≥ 16 they are reproduced by v2 within noise. Phases 3, 4, 6 and 7 (precision transfer, ternary/binary, u-μP input rule, depth) were run with v1 settings only.
 
 ---
 
@@ -84,7 +152,7 @@ Each layer computes `y = multiplier · (x @ Q(W)) + b`, with `W ~ N(0, std²)` a
 |---|---|---|---|
 | `sp` (standard) | std 1/√16, LR η0 | std √2/√D, LR η0 | std 1/√D, LR η0 |
 | `sp_sqrtD` | as SP, all LRs × √(d_base/D) | | |
-| `mup` (μP, Tensor Programs V) | as SP | std √2/√D, **LR η0·d_base/D** | std 1/√D, **mult d_base/D**, LR η0 |
+| `mup` (μP, Tensor Programs V) | as SP | std √2/√D, **LR η0·d_base/D** | std 1/√d_base (v1: 1/√D), **mult d_base/D**, LR η0 |
 | `umup` (u-μP, Blake et al.) | std 1, mult 1/√16, LR η0 | std 1, **mult √2/√D, LR η0/√D** | std 1, **mult 1/D**, LR η0 |
 
 - Biases are zero-initialised with LR η0 (× √(d_base/D) in `sp_sqrtD`).
@@ -101,7 +169,7 @@ Weights are quantised as `W_q = s · Q(W/s)`, where `Q` is a unit-format QKeras 
 - **`--range-mode calib`** takes ranges from a trained FP32 model (ablation). It is worse at 4 bits.
 
 ### Training protocol
-- Adam (β = 0.9/0.999, ε = 1e-8), batch 1024, 15 epochs (8505 steps).
+- Adam (β = 0.9/0.999, ε = 1e-14; v1 runs used 1e-8), batch 1024, 15 epochs (8505 steps).
 - Schedule: 5% linear warm-up, then cosine decay to 10%.
 - No weight decay and no early stopping. All widths use identical conditions.
 - One Adam instance per LR group.
@@ -155,6 +223,7 @@ python -m analysis.transfer_eval                # test acc / AUC vs width, time-
 python -m analysis.finite_width                 # finite-width breakdown, source->target heatmaps
 python -m analysis.umup_fanout                  # u-muP input-LR rule: loss, quantisation penalty, scale drift
 python -m analysis.depth                        # depth transfer (residual MLP, depth-muP)
+python -m analysis.compare_versions             # v1 vs v2 (corrected muP readout, Adam eps) + FP32 muP ablation
 python -m analysis.phase2_summary --sweep phase3_precision,phase4_extreme,phase5_small_width \
     --precisions ternary,binary --fp32 phase1_fp32,phase5_small_width --name phase4_extreme
 ```
@@ -174,10 +243,15 @@ Per-sweep summary tables are in `results/<sweep>.csv` (one row per run); the raw
 | `phase7_depth` | residual MLP, D=128, L = 1…32 blocks; SP, μP, μP + depth-μP, u-μP + depth-μP; FP32 + fixed4 | 2040 |
 | `scale_stats` | μP / u-μP at their η* (D = 16…1024), logging end-of-training scale statistics | 32 |
 | extra seeds | 2 more seeds within ±2 octaves of each η* for phase2 (+1506), phase3 (+860), phase5 quantised (+644) | 3010 |
+| `v2_phase1_fp32` | **v2 settings.** FP32, 4 arms. D = 32…2048: 21 LRs, 3 seeds. D = 4, 8, 16: 25 LRs, 5 seeds | 3264 |
+| `v2_phase2_fixed` | **v2.** fixed8/4 × latent/auto, SP/μP/u-μP, D = 4…2048, 2–3 seeds, +2 seeds near each η* | 8059 |
+| `v2_ablation_fp32` | **v2.** μP FP32, one correction at a time (readout fix only, ε fix only), D = 4…2048 | 1632 |
+| `v2_transfer_eval` | **v2.** η* tuned at D=32 vs own η*, D = 4…2048, test acc/AUC, half-epoch checkpoints | 912 |
 
 ---
 
 ## Results
+*Detailed results with the **v1** settings. See "v2: corrected μP readout and Adam ε" above for the corrected runs, which reproduce these for D ≥ 16.*
 
 ### Coordinate checks (forward and backward pass)
 These record per-layer RMS quantities during the first 10 Adam steps against width, at a fixed η0 (`plots/coord_check/`). A parametrisation that transfers should give curves that are **flat in D**.
@@ -393,6 +467,7 @@ Thresholds used for the time-to-threshold study:
 ## Caveats
 - **η0* noise is about ±0.5 octave**, partly from basins being flat on this dataset. At D=64, SP and μP are the identical network, but multi-threaded TF is not bit-reproducible, and their quantised η0* differ by up to 0.5 octave. Smaller shifts are not significant.
 - **u-μP leaves unit scale during training.** At η0* ≈ 0.2 (D=64) the hidden pre-activation RMS is about 13–17, biases reach about ±20 and input weights reach RMS about 7. Fixed-range quantisers therefore cost u-μP more than μP. The paper's input-LR rule (`phase6_umup_fanout`) only halves this in FP32. The u-μP results assume no normalisation layers and no weight decay; with those, u-μP may behave differently.
+- **The v1 coordinate-check plots (`plots/coord_check/`) used Keras' default Adam ε = 1e-7**, not the 1e-8 of the v1 training runs. The v2 plots (`plots/coord_check_v2/`) use 1e-14.
 - **Only the LR is transferred.** Initialisation scale, multipliers, weight decay, batch size and schedule are fixed. The study uses one dataset, small MLPs/ResMLPs and Adam.
 - **`fixed2` is W2A2; `ternary`/`binary` are weight-only with 8-bit activations.** They are different regimes, not a bit-width ranking.
 - **Time-to-threshold** is measured inside the fixed 15-epoch cosine schedule.
