@@ -14,11 +14,15 @@ mup       muP (Tensor Programs V, Adam), written so that mup == sp exactly at D 
             hidden LR eta0 * d_base/fan_in, readout multiplier d_base/fan_in (mup-package MuReadout style).
 umup      u-muP (Blake et al. 2024, Table 2): unit-variance weights, width-dependent scale in the
             forward multiplier; hidden LR eta0 / sqrt(fan_in), output multiplier 1/fan_in.
+mup_u     muP training dynamics stored at unit scale: every muP tensor shifted by the abc-symmetry
+            A <- A*theta, B <- B/theta, C <- C/theta with theta = B_muP (identical to mup in FP32;
+            only what a quantiser sees changes).
+umup_m    u-muP training dynamics stored like muP (theta = B_umup / B_muP): identical to umup in FP32.
 """
 import math
 from dataclasses import dataclass, asdict
 
-ARMS = ("sp", "sp_sqrtD", "mup", "umup")
+ARMS = ("sp", "sp_sqrtD", "mup", "umup", "mup_u", "umup_m")
 ROLES = ("input", "hidden", "output")
 RELU_GAIN = math.sqrt(2.0)
 
@@ -46,6 +50,21 @@ def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
         raise ValueError(f"unknown arm {arm!r}; choose from {ARMS}")
     if role not in ROLES:
         raise ValueError(f"unknown role {role!r}")
+    if arm in ("mup_u", "umup_m"):
+        # exact abc-symmetry of an existing arm (Tensor Programs V, J.2.1): same Adam dynamics,
+        # different stored scale. Biases are unaffected.
+        kw = dict(umup_input_lr=umup_input_lr, readout_zero_init=readout_zero_init,
+                  mup_readout=mup_readout)
+        m = get_tensor_rule("mup", role, fan_in, fan_out, width, d_base, **kw)
+        if arm == "mup_u":
+            src, theta = m, m.init_std                 # stored std -> 1
+        else:
+            src = get_tensor_rule("umup", role, fan_in, fan_out, width, d_base, **kw)
+            theta = src.init_std / m.init_std if m.init_std > 0 else 0.0   # stored std -> muP's
+        if theta == 0.0:                               # zero-initialised readout: nothing to shift
+            return src
+        return TensorRule(src.init_std / theta, src.multiplier * theta, src.lr_mult / theta,
+                          src.bias_lr_mult)
     gain = 1.0 if role == "input" else RELU_GAIN
 
     if arm in ("sp", "sp_sqrtD"):

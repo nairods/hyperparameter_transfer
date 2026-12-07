@@ -1,0 +1,51 @@
+{
+  "sweep": "v2_pilot_prereq",
+  "grid": {
+    "arm": [
+      "mup",
+      "umup"
+    ],
+    "norm": [
+      "rms"
+    ],
+    "no_bias": [
+      true
+    ],
+    "weight_decay": [
+      0.0,
+      3.0517578125e-05,
+      0.0001220703125,
+      0.00048828125
+    ],
+    "width": [
+      64,
+      512
+    ],
+    "precision": [
+      "fp32"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0
+    ]
+  },
+  "eta0": {
+    "mup": {
+      "center": 0.0078125,
+      "k_min": -6,
+      "k_max": 6,
+      "step": 1
+    },
+    "umup": {
+      "center": 0.25,
+      "k_min": -6,
+      "k_max": 6,
+      "step": 1
+    }
+  },
+  "fixed": {
+    "epochs": 15
+  }
+}

@@ -156,3 +156,51 @@ def test_v2_settings_change_run_ids_but_v1_ids_stay():
     v2 = parse_args(["--arm", "mup", "--width", "256", "--eta0", "0.008"])
     assert v2.adam_eps == 1e-14 and v2.mup_readout == "base"
     assert run_id({k: getattr(v2, k) for k in CONFIG_KEYS}) != run_id(cfg1)
+
+
+@pytest.mark.parametrize("ref,alt", [("mup", "mup_u"), ("umup", "umup_m")])
+def test_abc_symmetry_arms_are_exactly_equivalent(ref, alt):
+    """mup_u / umup_m are exact abc-reparametrisations of mup / umup: same effective weights at init and
+    the same Adam trajectory (up to float rounding), only the stored scale differs."""
+    tf.random.set_seed(0)
+    x = tf.random.normal((512, 16))
+    y = tf.random.uniform((512,), 0, 5, dtype=tf.int64)
+    outs, stored = [], []
+    for arm in (ref, alt):
+        m, info = build_mlp(arm, 128, seed=3)
+        opts = {}
+        for v in m.trainable_variables:
+            opts.setdefault(float(v.lr_mult), []).append(v)
+        opt_list = [(tf.keras.optimizers.Adam(0.01 * k, epsilon=1e-14), vs) for k, vs in opts.items()]
+        allv = [v for _, vs in opt_list for v in vs]
+        for _ in range(20):
+            with tf.GradientTape() as t:
+                loss = tf.reduce_mean(tf.keras.losses.sparse_categorical_crossentropy(y, m(x), from_logits=True))
+            g = t.gradient(loss, allv)
+            i = 0
+            for o, vs in opt_list:
+                o.apply_gradients(zip(g[i:i + len(vs)], vs))
+                i += len(vs)
+        outs.append(m(x).numpy())
+        stored.append([l["init_std"] for l in info])
+    np.testing.assert_allclose(outs[1], outs[0], rtol=1e-3, atol=1e-4)
+    assert stored[0] != stored[1]          # but the stored scales differ
+    if alt == "mup_u":
+        assert all(s == pytest.approx(1.0) for s in stored[1])
+
+
+def test_rms_norm_and_weight_decay_and_no_bias():
+    m, _ = build_mlp("umup", 64, norm="rms", use_bias=False, seed=0)
+    _, pre = m(tf.random.normal((256, 16)) * 7.0, return_hidden=True)
+    for z in pre[:-1]:
+        np.testing.assert_allclose(np.sqrt(np.mean(z.numpy() ** 2, axis=-1)), 1.0, rtol=1e-3)
+    assert all(not l.use_bias for l in m.dense_layers)
+    assert len(m.trainable_variables) == 4   # kernels only
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    a = parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    b = parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01", "--norm", "rms", "--weight-decay",
+                    "1e-4", "--no-bias"])
+    assert run_id({k: getattr(b, k) for k in CONFIG_KEYS}) != run_id(cfg)
+    legacy = {k: v for k, v in cfg.items() if k not in ("norm", "weight_decay", "no_bias")}
+    assert run_id(cfg) == run_id(legacy)

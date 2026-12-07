@@ -44,14 +44,23 @@ def stats_at_optimum(df, opt):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--version", default="v1", choices=["v1", "v2"])
+    a = ap.parse_args()
+    if a.version == "v2":
+        lr_sweeps, stats_sweeps, name = ("v2_phase1_fp32,v2_phase2_fixed,v2_phase6_umup_fanout",
+                                         "v2_phase6_umup_fanout,v2_scale_stats", "v2_umup_fanout")
+    else:
+        lr_sweeps, stats_sweeps, name = LR_SWEEPS, "phase6_umup_fanout,scale_stats", "umup_fanout"
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from . import style
     style.apply()
-    out_dir = os.path.join(PROJECT_DIR, "plots", "umup_fanout")
+    out_dir = os.path.join(PROJECT_DIR, "plots", name)
     os.makedirs(out_dir, exist_ok=True)
-    df = collect(LR_SWEEPS)
+    df = collect(lr_sweeps)
     df = df[(df["tag"].fillna("") == "") & df.arm.isin(ARMS)]
     keep = pd.Series(False, index=df.index)
     for prec, mode in SETTINGS:
@@ -92,7 +101,7 @@ def main():
         print("saved", path)
 
     # 3. scale statistics at the optimum: umup_fo from its LR sweep, mup/umup from the scale_stats runs
-    st = collect("phase6_umup_fanout,scale_stats")
+    st = collect(stats_sweeps)
     st = st[st.arm.isin(ARMS) & st.precision.isin(["fp32", "fixed4"]) & (st.scale_mode == "latent")]
     if "pre_rms_1" not in st.columns:
         print("no final_stats yet")

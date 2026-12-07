@@ -15,15 +15,18 @@ import pandas as pd
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_COLS = ["arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs", "d_base",
             "umup_input_lr", "readout_zero_init", "tag", "arch", "depth_scaling", "depth_base",
-            "adam_eps", "mup_readout"]
-CACHE_VERSION = 3   # bump when collect() output columns change
+            "adam_eps", "mup_readout", "norm", "weight_decay", "no_bias"]
+CACHE_VERSION = 4   # bump when collect() output columns change
 
 
 def arm_label(cfg):
     """Analysis-level arm name: u-muP with the paper's input-LR rule gets its own label."""
-    if cfg.get("arm") == "umup" and cfg.get("umup_input_lr") == "fan_out":
-        return "umup_fo"
-    return cfg.get("arm")
+    arm = cfg.get("arm")
+    if arm == "umup" and cfg.get("umup_input_lr") == "fan_out":
+        arm = "umup_fo"
+    if cfg.get("norm", "none") == "rms":   # u-muP paper prerequisites (norm, weight decay, no bias)
+        arm = arm + "+norm"
+    return arm
 
 
 def collect(sweep):

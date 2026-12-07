@@ -16,10 +16,15 @@ from .quant import act_quantizer, layer_quantizers
 
 
 class MLP(tf.keras.Model):
-    def __init__(self, dense_layers, act_qs=None, **kwargs):
+    """norm="rms": non-trainable RMS normalisation (unit RMS per sample) of every non-output
+    pre-activation, before the activation (u-muP paper prerequisite: normalisation without
+    trainable parameters)."""
+
+    def __init__(self, dense_layers, act_qs=None, norm="none", **kwargs):
         super().__init__(**kwargs)
         self.dense_layers = dense_layers
         self.act_qs = act_qs or [None] * (len(dense_layers) - 1)
+        self.norm = norm
 
     def _act(self, h, i):
         q = self.act_qs[i]
@@ -28,10 +33,13 @@ class MLP(tf.keras.Model):
     def call(self, x, return_hidden=False):
         pre = []
         h = x
+        last = len(self.dense_layers) - 1
         for i, layer in enumerate(self.dense_layers):
             z = layer(h)
+            if self.norm == "rms" and i < last:
+                z = z * tf.math.rsqrt(tf.reduce_mean(tf.square(z), axis=-1, keepdims=True) + 1e-6)
             pre.append(z)
-            h = self._act(z, i) if i < len(self.dense_layers) - 1 else z
+            h = self._act(z, i) if i < last else z
         return (h, pre) if return_hidden else h
 
 
@@ -90,7 +98,7 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
 
 def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base=64, seed=0,
               n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None,
-              mup_readout="base"):
+              mup_readout="base", norm="none", use_bias=True):
     """calib: optional list (one per dense layer) of {"kernel", "bias", "acts"} from a trained FP32
     model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges."""
     layers, info, act_qs = [], [], []
@@ -105,12 +113,12 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
         kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
         if role != "output":
             act_qs.append(act_quantizer(precision, None if lc is None else lc["acts"]))
-        layers.append(ScaledQDense(fan_out, rule, kq, bq, role=role, seed=seed * 1000 + i,
-                                   name=f"dense_{i}_{role}"))
+        layers.append(ScaledQDense(fan_out, rule, kq, bq if use_bias else None, role=role,
+                                   seed=seed * 1000 + i, name=f"dense_{i}_{role}", use_bias=use_bias))
         info.append({"role": role, "fan_in": fan_in, "fan_out": fan_out, **rule.as_dict(),
                      "kernel_quantizer": kq.describe() if kq else None,
-                     "bias_s": bq.s if bq else None,
+                     "bias_s": bq.s if (bq and use_bias) else None,
                      "act_s": act_qs[-1].s if role != "output" and act_qs[-1] is not None else None})
-    model = MLP(layers, act_qs)
+    model = MLP(layers, act_qs, norm=norm)
     model.build((None, n_in))
     return model, info

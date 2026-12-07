@@ -39,6 +39,11 @@ def parse_args(argv=None):
     p.add_argument("--d-base", type=int, default=64)
     p.add_argument("--adam-eps", type=float, default=1e-14,
                    help="v2 default 1e-14 (negligible); the v1 results used 1e-8")
+    p.add_argument("--norm", default="none", choices=["none", "rms"],
+                   help="rms: non-trainable RMS norm of every hidden pre-activation (u-muP prerequisite)")
+    p.add_argument("--weight-decay", type=float, default=0.0,
+                   help="independent (decoupled, LR-free) weight decay on kernels: w <- w(1 - wd*lr_factor)")
+    p.add_argument("--no-bias", action="store_true", help="dense layers without biases")
     p.add_argument("--mup-readout", default="base", choices=["base", "legacy"],
                    help="muP readout init std: base = 1/sqrt(d_base) (v2), legacy = 1/sqrt(D) (v1)")
     p.add_argument("--umup-input-lr", default="const", choices=["const", "fan_out"])
@@ -64,11 +69,12 @@ def parse_args(argv=None):
 CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs",
                "max_steps", "batch_size", "warmup_frac", "final_lr_frac", "d_base", "adam_eps",
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
-               "depth_base", "mup_readout")
+               "depth_base", "mup_readout", "norm", "weight_decay", "no_bias")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
-                      "depth_base": 2, "mup_readout": "legacy"}   # v1 runs had legacy readout
+                      "depth_base": 2, "mup_readout": "legacy",   # v1 runs had legacy readout
+                      "norm": "none", "weight_decay": 0.0, "no_bias": False}
 
 
 def run_id(cfg):
@@ -147,7 +153,8 @@ def main(argv=None):
                                       args.scale_mode, args.d_base, args.seed,
                                       umup_input_lr=args.umup_input_lr,
                                       readout_zero_init=args.readout_zero_init, calib=calib,
-                                      mup_readout=args.mup_readout)
+                                      mup_readout=args.mup_readout, norm=args.norm,
+                                      use_bias=not args.no_bias)
 
     steps_per_epoch = len(Xtr) // args.batch_size
     total_steps = args.max_steps or steps_per_epoch * args.epochs
@@ -161,6 +168,7 @@ def main(argv=None):
                                         epsilon=args.adam_eps) for m in groups}
     group_list = [(opts[m], args.eta0 * m, groups[m]) for m in groups]
     all_vars = [v for _, _, vs in group_list for v in vs]
+    kernels = [l.kernel for l in model.dense_layers]
     loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
 
     @tf.function
@@ -174,6 +182,9 @@ def main(argv=None):
         for opt, _, vs in group_list:
             opt.apply_gradients(zip(grads[i:i + len(vs)], vs))
             i += len(vs)
+        if args.weight_decay > 0:   # independent weight decay on kernels (not scaled by the LR)
+            for k in kernels:
+                k.assign(k * (1.0 - args.weight_decay * lr_factor_t))
         return loss
 
     @tf.function
@@ -304,7 +315,7 @@ def main(argv=None):
             "pre_rms": float(tf.sqrt(tf.reduce_mean(z ** 2))), "pre_absmax": float(tf.reduce_max(tf.abs(z))),
             "w_rms": float(tf.sqrt(tf.reduce_mean(l.kernel ** 2))),
             "w_absmax": float(tf.reduce_max(tf.abs(l.kernel))),
-            "b_absmax": float(tf.reduce_max(tf.abs(l.bias))),
+            "b_absmax": float(tf.reduce_max(tf.abs(l.bias))) if l.use_bias else 0.0,
             "act_clip_frac": (float(tf.reduce_mean(tf.cast(z >= model.act_qs[i].s, tf.float32)))
                               if i < len(model.act_qs) and model.act_qs[i] is not None else None),
         } for i, (l, z) in enumerate(zip(model.dense_layers, pre))]

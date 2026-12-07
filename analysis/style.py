@@ -4,10 +4,13 @@ import matplotlib as mpl
 # ordinal ramp (light -> dark = narrow -> wide), steps 250..700 of the reference blue ramp
 WIDTH_RAMP = ["#86b6ef", "#6da7ec", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", "#184f95", "#104281",
               "#0d366b"]
-CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
-ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo"]
+CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948",
+               "#7a5c1e"]   # 9th: for the 9-arm order (umup+norm)
+ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo", "mup_u", "umup_m", "mup+norm", "umup+norm"]
 ARM_LABEL = {"sp": "SP", "sp_sqrtD": r"SP, $\eta_0\sqrt{d_{base}/D}$", "mup": r"$\mu$P", "umup": r"u-$\mu$P",
-             "umup_fo": r"u-$\mu$P, input $\eta/\sqrt{\rm fan_{out}}$"}
+             "umup_fo": r"u-$\mu$P, input $\eta/\sqrt{\rm fan_{out}}$",
+             "mup_u": r"$\mu$P stored at unit scale", "umup_m": r"u-$\mu$P stored like $\mu$P",
+             "mup+norm": r"$\mu$P + norm, WD, no bias", "umup+norm": r"u-$\mu$P + norm, WD, no bias"}
 PRECISION_ORDER = ["fp32", "fixed8", "fixed6", "fixed4", "fixed3", "fixed2", "ternary", "binary"]
 
 

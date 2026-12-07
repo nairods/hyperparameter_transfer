@@ -50,14 +50,19 @@ def penalty_table(df, opt):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sweep", default="phase7_depth")
+    ap.add_argument("--name", default="depth", help="output folder under plots/")
+    a = ap.parse_args()
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from . import style
     style.apply()
-    out_dir = os.path.join(PROJECT_DIR, "plots", "depth")
+    out_dir = os.path.join(PROJECT_DIR, "plots", a.name)
     os.makedirs(out_dir, exist_ok=True)
-    df = load()
+    df = load(a.sweep)
     opt = optimum_table(df, ["variant_name", "depth", "precision"])
     opt.to_csv(os.path.join(out_dir, "optimum.csv"), index=False)
     pen = penalty_table(df, opt)

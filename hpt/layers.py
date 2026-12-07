@@ -10,8 +10,9 @@ class ScaledQDense(tf.keras.layers.Layer):
     """
 
     def __init__(self, units, rule, kernel_quantizer=None, bias_quantizer=None, role="hidden",
-                 seed=None, **kwargs):
+                 seed=None, use_bias=True, **kwargs):
         super().__init__(**kwargs)
+        self.use_bias = use_bias
         self.units = units
         self.rule = rule
         self.role = role
@@ -25,16 +26,21 @@ class ScaledQDense(tf.keras.layers.Layer):
                 tf.keras.initializers.RandomNormal(stddev=self.rule.init_std, seed=self.seed))
         self.kernel = self.add_weight(name="kernel", shape=(fan_in, self.units), initializer=init,
                                       trainable=True)
-        self.bias = self.add_weight(name="bias", shape=(self.units,), initializer="zeros",
-                                    trainable=True)
         self.kernel.lr_mult = self.rule.lr_mult
-        self.bias.lr_mult = self.rule.bias_lr_mult
+        if self.use_bias:
+            self.bias = self.add_weight(name="bias", shape=(self.units,), initializer="zeros",
+                                        trainable=True)
+            self.bias.lr_mult = self.rule.bias_lr_mult
+        else:
+            self.bias = tf.zeros((self.units,))
         super().build(input_shape)
 
     def quantized_kernel(self):
         return self.kernel if self.kernel_quantizer is None else self.kernel_quantizer(self.kernel)
 
     def quantized_bias(self):
+        if not self.use_bias:
+            return 0.0
         return self.bias if self.bias_quantizer is None else self.bias_quantizer(self.bias)
 
     def kernel_codes(self):

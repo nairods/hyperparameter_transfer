@@ -17,9 +17,14 @@ WIDTHS = [16, 64, 256, 1024]
 
 
 def main():
-    fp = pd.read_csv(os.path.join(PROJECT, "plots", "phase1_fp32", "optimum_all.csv"))
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--version", default="v1", choices=["v1", "v2"])
+    a = ap.parse_args()
+    pre = "v2_" if a.version == "v2" else ""
+    fp = pd.read_csv(os.path.join(PROJECT, "plots", f"{pre}phase1_fp32", "optimum_all.csv"))
     fp["precision"], fp["scale_mode"] = "fp32", "latent"
-    q = pd.read_csv(os.path.join(PROJECT, "plots", "phase2_fixed", "optimum_all.csv"))
+    q = pd.read_csv(os.path.join(PROJECT, "plots", f"{pre}phase2_fixed", "optimum_all.csv"))
     opt = pd.concat([fp, q], ignore_index=True)
     runs = []
     for (prec, mode) in [("fp32", "latent"), ("fixed4", "latent")]:
@@ -32,8 +37,9 @@ def main():
                 for seed in (0, 1):
                     runs.append({"arm": arm, "width": w, "precision": prec, "scale_mode": mode,
                                  "eta0": float(f"{o.eta_star.iloc[0]:.6g}"), "seed": seed, "epochs": 15,
-                                 "tag": "scale_stats", "adam_eps": 1e-8, "mup_readout": "legacy"})
-    write_jobs("scale_stats", runs)
+                                 "tag": "scale_stats",
+                                 **({"adam_eps": 1e-8, "mup_readout": "legacy"} if a.version == "v1" else {})})
+    write_jobs(f"{pre}scale_stats", runs)
 
 
 if __name__ == "__main__":
