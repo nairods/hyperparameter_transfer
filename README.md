@@ -102,7 +102,24 @@ After review, two settings were corrected. All core studies were rerun with them
   Between v1 and v2 these move by factors 2–4 in both directions, which is consistent with seed noise.
 - **Other v2 plots:** `plots/v2_phase1_fp32/` (FP32 transfer curves) and `plots/v2_phase2_fixed/` (η0* and transition rates vs width at 8/4 bits).
 
-The detailed sections under **Results** below show the v1 runs. For D ≥ 16 they are reproduced by v2 within noise. Phases 3, 4, 6 and 7 (precision transfer, ternary/binary, u-μP input rule, depth) were run with v1 settings only.
+**The remaining studies were also rerun with v2 settings** (`v2_phase3_precision`, `v2_phase4_extreme`, `v2_phase6_umup_fanout`, `v2_phase7_depth`, `v2_scale_stats`). All reproduce their v1 conclusions:
+- **Precision transfer** (`plots/v2_phase3_precision/`):
+  - μP's FP32 η0* carries over to fixed8/6/4, ternary and binary: within 0.84–1.28× at D=512, and 0.6–1.5× at D=64.
+  - u-μP's optimum drops with fewer bits (D=64, auto scale: 0.80 → 0.41 → 0.18 for 8 → 6 → 4 bits).
+  - fixed2 (W2A2) fails for all parametrisations.
+- **Ternary/binary across width** (`plots/v2_phase4_extreme/`). Slopes of η0* over D = 4…2048:
+  - μP −0.03…+0.40 (v1: +0.05…+0.51);
+  - u-μP +0.28…+0.58 (v1: +0.25…+0.53);
+  - SP −0.12…−0.50.
+- **u-μP input rule η/√fan_out** (`plots/v2_umup_fanout/`):
+  - width transfer is still worse (η0* slopes +0.35…+0.48);
+  - in FP32 it still only halves u-μP's scale drift (hidden RMS 5–15 vs 13–19; μP 3–4.5).
+- **Depth** (`plots/v2_depth/`). Cost of reusing η0*(L=2) at L=32 blocks:
+  - with depth-μP: ≤ 0.0012 (FP32) and ≤ 0.0013 (4-bit μP);
+  - without depth scaling: 0.047 (μP) and 0.056 (SP) in FP32, 0.073 (μP) at 4 bits.
+- **Breakdown widths for ternary/binary** (`plots/v2_finite_width/`): D_c is about 16–256 for μP and u-μP, and ≥ 256 for SP. This agrees with v1 within the factor-2–4 noise.
+
+The detailed sections under **Results** below show the v1 runs. They are reproduced by the v2 runs within noise for D ≥ 16.
 
 ---
 
