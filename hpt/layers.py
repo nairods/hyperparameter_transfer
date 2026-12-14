@@ -2,6 +2,15 @@
 import tensorflow as tf
 
 
+def _initializer(std, dist="normal", seed=None):
+    if std == 0.0:
+        return tf.keras.initializers.Zeros()
+    if dist == "uniform":
+        a = std * 3.0 ** 0.5
+        return tf.keras.initializers.RandomUniform(-a, a, seed=seed)
+    return tf.keras.initializers.RandomNormal(stddev=std, seed=seed)
+
+
 class ScaledQDense(tf.keras.layers.Layer):
     """y = multiplier * (x @ Qk(W)) + Qb(b)
 
@@ -22,13 +31,14 @@ class ScaledQDense(tf.keras.layers.Layer):
 
     def build(self, input_shape):
         fan_in = int(input_shape[-1])
-        init = (tf.keras.initializers.Zeros() if self.rule.init_std == 0.0 else
-                tf.keras.initializers.RandomNormal(stddev=self.rule.init_std, seed=self.seed))
+        init = _initializer(self.rule.init_std, self.rule.dist, self.seed)
         self.kernel = self.add_weight(name="kernel", shape=(fan_in, self.units), initializer=init,
                                       trainable=True)
         self.kernel.lr_mult = self.rule.lr_mult
         if self.use_bias:
-            self.bias = self.add_weight(name="bias", shape=(self.units,), initializer="zeros",
+            b_init = _initializer(self.rule.bias_init_std, self.rule.dist,
+                                  None if self.seed is None else self.seed + 500)
+            self.bias = self.add_weight(name="bias", shape=(self.units,), initializer=b_init,
                                         trainable=True)
             self.bias.lr_mult = self.rule.bias_lr_mult
         else:

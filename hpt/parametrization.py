@@ -18,11 +18,19 @@ mup_u     muP training dynamics stored at unit scale: every muP tensor shifted b
             A <- A*theta, B <- B/theta, C <- C/theta with theta = B_muP (identical to mup in FP32;
             only what a quantiser sees changes).
 umup_m    u-muP training dynamics stored like muP (theta = B_umup / B_muP): identical to umup in FP32.
+
+"Standard" framework-default arms (global LR, no multipliers; SP in scaling terms, with each
+framework's own constants -- the models of the fastml benchmarking study):
+std_lecun   Keras/QKeras lecun_uniform: U(+-sqrt(3/fan_in)), zero bias.
+std_glorot  Keras/HGQ glorot_uniform: U(+-sqrt(6/(fan_in+fan_out))), zero bias. The input layer's
+            std shrinks with width (16 -> D), unlike SP.
+std_torch   PyTorch nn.Linear default: kernel and bias U(+-1/sqrt(fan_in)).
 """
 import math
 from dataclasses import dataclass, asdict
 
-ARMS = ("sp", "sp_sqrtD", "mup", "umup", "mup_u", "umup_m")
+STD_ARMS = ("std_lecun", "std_glorot", "std_torch")
+ARMS = ("sp", "sp_sqrtD", "mup", "umup", "mup_u", "umup_m") + STD_ARMS
 ROLES = ("input", "hidden", "output")
 RELU_GAIN = math.sqrt(2.0)
 
@@ -33,6 +41,8 @@ class TensorRule:
     multiplier: float      # constant forward multiplier applied after the matmul
     lr_mult: float         # kernel Adam LR = eta0 * lr_mult
     bias_lr_mult: float    # bias Adam LR = eta0 * bias_lr_mult
+    dist: str = "normal"   # kernel init distribution with std init_std: "normal" or "uniform"
+    bias_init_std: float = 0.0   # bias init std (same distribution as the kernel); 0 -> zeros
 
     def as_dict(self):
         return asdict(self)
@@ -65,6 +75,14 @@ def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
             return src
         return TensorRule(src.init_std / theta, src.multiplier * theta, src.lr_mult / theta,
                           src.bias_lr_mult)
+    if arm in STD_ARMS:
+        if arm == "std_lecun":
+            return TensorRule(1.0 / math.sqrt(fan_in), 1.0, 1.0, 1.0, dist="uniform")
+        if arm == "std_glorot":
+            return TensorRule(math.sqrt(2.0 / (fan_in + fan_out)), 1.0, 1.0, 1.0, dist="uniform")
+        s = 1.0 / math.sqrt(3.0 * fan_in)          # U(+-1/sqrt(fan_in))
+        return TensorRule(s, 1.0, 1.0, 1.0, dist="uniform", bias_init_std=s)
+
     gain = 1.0 if role == "input" else RELU_GAIN
 
     if arm in ("sp", "sp_sqrtD"):
@@ -103,3 +121,17 @@ def layer_shapes(width, depth=3, n_in=16, n_out=5):
     shapes += [("hidden", width, width)] * (depth - 1)
     shapes.append(("output", width, n_out))
     return shapes
+
+
+def tapered_shapes(hidden_dims, n_in=16, n_out=5):
+    """[(role, fan_in, fan_out), ...] for an MLP with explicit hidden sizes, e.g. [64, 32, 32]."""
+    dims = [n_in, *hidden_dims, n_out]
+    roles = ["input"] + ["hidden"] * (len(hidden_dims) - 1) + ["output"]
+    return [(r, a, b) for r, a, b in zip(roles, dims[:-1], dims[1:])]
+
+
+def scaled_hidden_dims(base_dims, width):
+    """Scale a base architecture (e.g. "64,32,32") so that its first hidden layer has `width` units."""
+    base = [int(x) for x in str(base_dims).split(",")] if isinstance(base_dims, str) else list(base_dims)
+    m = width / base[0]
+    return [max(1, int(round(h * m))) for h in base]

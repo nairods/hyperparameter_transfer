@@ -11,7 +11,7 @@ import math
 import tensorflow as tf
 
 from .layers import ScaledQDense
-from .parametrization import get_tensor_rule, layer_shapes
+from .parametrization import get_tensor_rule, layer_shapes, scaled_hidden_dims, tapered_shapes
 from .quant import act_quantizer, layer_quantizers
 
 
@@ -98,17 +98,35 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
 
 def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base=64, seed=0,
               n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None,
-              mup_readout="base", norm="none", use_bias=True):
+              mup_readout="base", norm="none", use_bias=True, hidden_dims=""):
     """calib: optional list (one per dense layer) of {"kernel", "bias", "acts"} from a trained FP32
-    model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges."""
+    model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges.
+
+    hidden_dims: "" (uniform width x depth) or a base architecture such as "64,32,32", scaled so that
+    the first hidden layer has `width` units (width multiplier width/64). Each layer's own width and
+    base width (d_base/width times it) enter the parametrisation, so muP == SP at width == d_base."""
+    if hidden_dims:
+        shapes = tapered_shapes(scaled_hidden_dims(hidden_dims, width), n_in, n_out)
+        base_dims = scaled_hidden_dims(hidden_dims, d_base)
+        base_shapes = tapered_shapes(base_dims, n_in, n_out)
+    else:
+        shapes = layer_shapes(width, depth, n_in, n_out)
+        base_shapes = None
     layers, info, act_qs = [], [], []
-    for i, (role, fan_in, fan_out) in enumerate(layer_shapes(width, depth, n_in, n_out)):
-        rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr,
+    for i, (role, fan_in, fan_out) in enumerate(shapes):
+        if base_shapes is None:
+            lw, lb = width, d_base
+            ref_fan_in = fan_in if role == "input" else d_base
+            ref_fan_out = fan_out if role == "output" else d_base
+        else:   # per-layer width and base width of the tapered net
+            _, bfi, bfo = base_shapes[i]
+            lw, lb = (fan_out, bfo) if role == "input" else (fan_in, bfi)
+            ref_fan_in, ref_fan_out = bfi, bfo
+        rule = get_tensor_rule(arm, role, fan_in, fan_out, lw, lb, umup_input_lr,
                                readout_zero_init, mup_readout=mup_readout)
         # the latent grid is frozen at the base width: reference std of the stored kernel at d_base
-        ref_fan_in = fan_in if role == "input" else d_base
-        ref_rule = get_tensor_rule(arm, role, ref_fan_in, fan_out if role == "output" else d_base,
-                                   d_base, d_base, umup_input_lr, readout_zero_init=False)
+        ref_rule = get_tensor_rule(arm, role, ref_fan_in, ref_fan_out, lb, lb, umup_input_lr,
+                                   readout_zero_init=False)
         lc = None if calib is None else calib[i]
         kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
         if role != "output":

@@ -219,3 +219,75 @@ def test_calibrated_weight_formats():
     assert kq2.s == optimal_po2_scale_samples("fixed", 4, w) < kq.s   # MSE accepts clipping the outlier
     _, bq_init = layer_quantizers("fixed4", "hidden", "latent", 1.0, None)
     assert bq.s == bq2.s == bq_init.s
+
+
+# ---- side project: standard (framework-default) arms, tapered nets, benchmark protocol ----
+
+@pytest.mark.parametrize("arm,expect", [
+    ("std_lecun", lambda fi, fo: 1 / math.sqrt(fi)),
+    ("std_glorot", lambda fi, fo: math.sqrt(2 / (fi + fo))),
+    ("std_torch", lambda fi, fo: 1 / math.sqrt(3 * fi)),
+])
+def test_std_arms_init(arm, expect):
+    for D in (64, 1024):
+        model, info = build_mlp(arm, D, seed=3)
+        for l, i in zip(model.dense_layers, info):
+            k = l.kernel.numpy()
+            assert i["lr_mult"] == 1.0 and i["multiplier"] == 1.0 and i["dist"] == "uniform"
+            assert k.std() == pytest.approx(expect(i["fan_in"], i["fan_out"]), rel=0.1 if k.size > 500 else 0.3)
+            assert np.abs(k).max() <= expect(i["fan_in"], i["fan_out"]) * math.sqrt(3) * (1 + 1e-6)
+            b = l.bias.numpy()
+            if arm == "std_torch":
+                assert np.abs(b).max() <= 1 / math.sqrt(i["fan_in"]) + 1e-7 and b.std() > 0
+            else:
+                assert not b.any()
+
+
+def test_existing_arms_init_unchanged():
+    """the new TensorRule fields default to the old behaviour (normal kernel, zero bias)"""
+    r = get_tensor_rule("sp", "hidden", 64, 64, 64, 64)
+    assert r.dist == "normal" and r.bias_init_std == 0.0
+    model, _ = build_mlp("sp", 64, seed=1)
+    assert not model.dense_layers[0].bias.numpy().any()
+
+
+def test_tapered_net_and_mup_equals_sp_at_base():
+    from hpt.parametrization import scaled_hidden_dims
+    assert scaled_hidden_dims("64,32,32", 128) == [128, 64, 64]
+    assert scaled_hidden_dims("64,32,32", 32) == [32, 16, 16]
+    _, sp = build_mlp("sp", 64, hidden_dims="64,32,32", n_out=1)
+    _, mu = build_mlp("mup", 64, hidden_dims="64,32,32", n_out=1)
+    assert [(i["fan_in"], i["fan_out"]) for i in sp] == [(16, 64), (64, 32), (32, 32), (32, 1)]
+    for a, b in zip(sp, mu):
+        assert (a["init_std"], a["multiplier"], a["lr_mult"]) == pytest.approx((b["init_std"], b["multiplier"], b["lr_mult"]))
+    _, mu4 = build_mlp("mup", 256, hidden_dims="64,32,32")
+    assert [i["lr_mult"] for i in mu4] == pytest.approx([1.0, 0.25, 0.25, 1.0])
+    assert mu4[-1]["multiplier"] == pytest.approx(0.25)
+
+
+def test_side_project_keys_keep_run_ids():
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    a = parse_args(["--arm", "mup", "--width", "256", "--eta0", "0.01", "--precision", "fixed8"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    legacy = {k: v for k, v in cfg.items() if k not in ("hidden_dims", "schedule", "task")}
+    assert run_id(cfg) == run_id(legacy)
+    for k, v in (("hidden_dims", "64,32,32"), ("schedule", "constant"), ("task", "qg_vs_wzt")):
+        assert run_id({**cfg, k: v}) != run_id(cfg)
+
+
+def test_schedules():
+    from hpt.train import lr_factor
+    assert lr_factor(500, 1000, 0.05, 0.1, "constant") == 1.0
+    assert lr_factor(0, 1000, 0.05, 0.1, "cosine") == 1.0
+    assert lr_factor(1000, 1000, 0.05, 0.1, "cosine") == pytest.approx(0.0)
+    assert lr_factor(10, 1000, 0.05, 0.1) == lr_factor(10, 1000, 0.05, 0.1, "warmup_cosine")
+
+
+def test_binary_task_smoke(tmp_path):
+    import json
+    from hpt.train import main
+    out = main(["--arm", "std_lecun", "--width", "32", "--hidden-dims", "64,32,32", "--eta0", "0.001",
+                "--task", "qg_vs_wzt", "--schedule", "constant", "--adam-eps", "1e-7",
+                "--max-steps", "20", "--threads", "0", "--out-dir", str(tmp_path), "--sweep", "t"])
+    r = json.load(open(out))
+    assert r["layers"][-1]["fan_out"] == 1 and 0.4 < r["final_val_auc"] <= 1.0

@@ -65,6 +65,12 @@ def parse_args(argv=None):
     p.add_argument("--eval-test", action="store_true")
     p.add_argument("--evals-per-epoch", type=int, default=1,
                    help="validation evaluations per epoch, evenly spaced (logged in history['evals'] if > 1)")
+    p.add_argument("--hidden-dims", default="",
+                   help='base architecture, e.g. "64,32,32", scaled so the first hidden layer has --width units')
+    p.add_argument("--schedule", default="warmup_cosine", choices=["warmup_cosine", "constant", "cosine"],
+                   help="cosine: no warmup, decay to 0 (Keras CosineDecay, as the HGQ benchmark)")
+    p.add_argument("--task", default="multiclass", choices=["multiclass", "qg_vs_wzt"],
+                   help="qg_vs_wzt: binary q/g (background) vs W/Z/top (signal), sigmoid output")
     p.add_argument("--tag", default="", help="free label stored in the config (e.g. LR source)")
     p.add_argument("--sweep", default="debug")
     p.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "results"))
@@ -78,13 +84,14 @@ CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed
                "max_steps", "batch_size", "warmup_frac", "final_lr_frac", "d_base", "adam_eps",
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
                "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
-               "calib_what", "calib_rule")
+               "calib_what", "calib_rule", "hidden_dims", "schedule", "task")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
                       "depth_base": 2, "mup_readout": "legacy",   # v1 runs had legacy readout
                       "norm": "none", "weight_decay": 0.0, "no_bias": False, "calib_width": 0,
-                      "calib_what": "all", "calib_rule": "mse"}
+                      "calib_what": "all", "calib_rule": "mse", "hidden_dims": "",
+                      "schedule": "warmup_cosine", "task": "multiclass"}
 
 
 def run_id(cfg):
@@ -111,8 +118,13 @@ def auc_scores(y, probs):
     return float(np.mean(per_class)), per_class
 
 
-def lr_factor(step, total, warmup_frac, final_frac):
-    """Linear warmup then cosine decay to final_frac. Pure python (also used for logging)."""
+def lr_factor(step, total, warmup_frac, final_frac, schedule="warmup_cosine"):
+    """Linear warmup then cosine decay to final_frac. Pure python (also used for logging).
+    schedule "constant": 1; "cosine": cosine decay from 1 to 0 without warmup."""
+    if schedule == "constant":
+        return 1.0
+    if schedule == "cosine":
+        return 0.5 * (1 + math.cos(math.pi * min(1.0, step / max(1, total))))
     warm = max(1, int(round(warmup_frac * total)))
     if step < warm:
         return (step + 1) / warm
@@ -143,6 +155,13 @@ def main(argv=None):
     np.random.seed(args.seed)
     d = load(args.data)
     Xtr, ytr, Xva, yva = d["X_train"], d["y_train"], d["X_val"], d["y_val"]
+    binary = args.task != "multiclass"
+    if binary:   # q/g vs W/Z/top, as the benchmark's main task
+        classes = [str(c) for c in d["classes"]]
+        sig = np.array([classes.index(c) for c in ("w", "z", "t")])
+        d["y_test"] = np.isin(d["y_test"], sig).astype(np.int64)
+        ytr, yva = (np.isin(a, sig).astype(np.int64) for a in (ytr, yva))
+    n_out = 1 if binary else 5
 
     calib = None
     result_calib = None
@@ -174,7 +193,8 @@ def main(argv=None):
                                       umup_input_lr=args.umup_input_lr,
                                       readout_zero_init=args.readout_zero_init, calib=calib,
                                       mup_readout=args.mup_readout, norm=args.norm,
-                                      use_bias=not args.no_bias)
+                                      use_bias=not args.no_bias, hidden_dims=args.hidden_dims,
+                                      n_out=n_out)
 
     steps_per_epoch = len(Xtr) // args.batch_size
     total_steps = args.max_steps or steps_per_epoch * args.epochs
@@ -189,7 +209,13 @@ def main(argv=None):
     group_list = [(opts[m], args.eta0 * m, groups[m]) for m in groups]
     all_vars = [v for _, _, vs in group_list for v in vs]
     kernels = [l.kernel for l in model.dense_layers]
-    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
+    if binary:
+        _bce = tf.keras.losses.BinaryCrossentropy(from_logits=True)
+
+        def loss_fn(y, logits):
+            return _bce(tf.cast(y, tf.float32)[:, None], logits)
+    else:
+        loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
 
     @tf.function
     def train_step(x, y, lr_factor_t):
@@ -210,6 +236,11 @@ def main(argv=None):
     @tf.function
     def eval_batch(x, y):
         logits = model(x, training=False)
+        if binary:
+            l = tf.nn.sigmoid_cross_entropy_with_logits(tf.cast(y, tf.float32), logits[:, 0])
+            acc = tf.cast(tf.equal(tf.cast(logits[:, 0] > 0, tf.int64), y), tf.float32)
+            p1 = tf.nn.sigmoid(logits)
+            return tf.reduce_sum(l), tf.reduce_sum(acc), tf.concat([1.0 - p1, p1], axis=1)
         l = tf.keras.losses.sparse_categorical_crossentropy(y, logits, from_logits=True)
         acc = tf.cast(tf.equal(tf.argmax(logits, -1, output_type=tf.int64), y), tf.float32)
         return tf.reduce_sum(l), tf.reduce_sum(acc), tf.nn.softmax(logits)
@@ -266,8 +297,8 @@ def main(argv=None):
             if step >= total_steps:
                 break
             idx = perm[b * args.batch_size:(b + 1) * args.batch_size]
-            f_lr = tf.constant(lr_factor(step, total_steps, args.warmup_frac, args.final_lr_frac),
-                               tf.float32)
+            f_lr = tf.constant(lr_factor(step, total_steps, args.warmup_frac, args.final_lr_frac,
+                                         args.schedule), tf.float32)
             in_window = [s for s in tr_starts if s <= step < s + args.tr_window]
             if in_window:
                 before = codes()
