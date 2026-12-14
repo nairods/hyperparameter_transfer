@@ -19,8 +19,9 @@ class ScaledQDense(tf.keras.layers.Layer):
     """
 
     def __init__(self, units, rule, kernel_quantizer=None, bias_quantizer=None, role="hidden",
-                 seed=None, use_bias=True, **kwargs):
+                 seed=None, use_bias=True, input_quantizer=None, **kwargs):
         super().__init__(**kwargs)
+        self.input_quantizer = input_quantizer   # e.g. BitNet per-sample absmax; None -> identity
         self.use_bias = use_bias
         self.units = units
         self.rule = rule
@@ -59,4 +60,6 @@ class ScaledQDense(tf.keras.layers.Layer):
         return self.kernel_quantizer.codes(self.kernel)
 
     def call(self, x):
+        if self.input_quantizer is not None:
+            x = self.input_quantizer(x)
         return self.rule.multiplier * tf.matmul(x, self.quantized_kernel()) + self.quantized_bias()

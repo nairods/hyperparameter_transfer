@@ -19,6 +19,10 @@ import numpy as np
 import tensorflow as tf
 from qkeras import binary, quantized_bits, quantized_relu, ternary
 
+from .bitnet import input_quantizer as bitnet_input_quantizer
+from .bitnet import is_bitnet
+from .bitnet import layer_quantizers as bitnet_layer_quantizers
+
 PRECISIONS = ("fp32", "fixed8", "fixed6", "fixed4", "fixed3", "fixed2", "ternary", "binary")
 SCALE_MODES = ("latent", "auto")
 EXTREME_EDGE_BITS = 8   # first/last layer + activations for ternary / binary networks
@@ -146,6 +150,8 @@ def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None):
     """
     if precision == "fp32":
         return None, None
+    if is_bitnet(precision):   # BitNet (absmean weights, Q1.7 beta and bias), all roles
+        return bitnet_layer_quantizers(precision)
     wsamp = None if calib is None else calib["kernel"]
     if calib is not None and calib.get("rule") == "max" and precision not in ("ternary", "binary"):
         # no-overflow rule: smallest power of two covering the largest trained weight
@@ -174,7 +180,12 @@ def _bias_quantizer(bias_bits, calib):
 
 def act_quantizer(precision, calib_acts=None):
     """calib_acts: optional post-ReLU activation samples of this layer from the calibration model."""
-    if precision == "fp32":
+    if precision == "fp32" or is_bitnet(precision):   # BitNet quantises layer inputs instead
         return None
     bits = ACT_BITS_FOR_EXTREME if precision in ("ternary", "binary") else _bits(precision)
     return ActQuantizer(bits, samples=calib_acts)
+
+
+def input_quantizer(precision):
+    """Quantiser applied to each dense layer's input (BitNet per-sample absmax); None otherwise."""
+    return bitnet_input_quantizer(precision) if is_bitnet(precision) else None

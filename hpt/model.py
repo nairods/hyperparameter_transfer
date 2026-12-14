@@ -12,7 +12,7 @@ import tensorflow as tf
 
 from .layers import ScaledQDense
 from .parametrization import get_tensor_rule, layer_shapes, scaled_hidden_dims, tapered_shapes
-from .quant import act_quantizer, layer_quantizers
+from .quant import act_quantizer, input_quantizer, layer_quantizers
 
 
 class MLP(tf.keras.Model):
@@ -132,7 +132,8 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
         if role != "output":
             act_qs.append(act_quantizer(precision, None if lc is None else lc.get("acts")))
         layers.append(ScaledQDense(fan_out, rule, kq, bq if use_bias else None, role=role,
-                                   seed=seed * 1000 + i, name=f"dense_{i}_{role}", use_bias=use_bias))
+                                   seed=seed * 1000 + i, name=f"dense_{i}_{role}", use_bias=use_bias,
+                                   input_quantizer=input_quantizer(precision)))
         info.append({"role": role, "fan_in": fan_in, "fan_out": fan_out, **rule.as_dict(),
                      "kernel_quantizer": kq.describe() if kq else None,
                      "bias_s": bq.s if (bq and use_bias) else None,
