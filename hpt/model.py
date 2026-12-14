@@ -112,7 +112,7 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
         lc = None if calib is None else calib[i]
         kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
         if role != "output":
-            act_qs.append(act_quantizer(precision, None if lc is None else lc["acts"]))
+            act_qs.append(act_quantizer(precision, None if lc is None else lc.get("acts")))
         layers.append(ScaledQDense(fan_out, rule, kq, bq if use_bias else None, role=role,
                                    seed=seed * 1000 + i, name=f"dense_{i}_{role}", use_bias=use_bias))
         info.append({"role": role, "fan_in": fan_in, "fan_out": fan_out, **rule.as_dict(),

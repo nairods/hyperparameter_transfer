@@ -204,3 +204,18 @@ def test_rms_norm_and_weight_decay_and_no_bias():
     assert run_id({k: getattr(b, k) for k in CONFIG_KEYS}) != run_id(cfg)
     legacy = {k: v for k, v in cfg.items() if k not in ("norm", "weight_decay", "no_bias")}
     assert run_id(cfg) == run_id(legacy)
+
+
+def test_calibrated_weight_formats():
+    """Re-picked latent formats: 'max' covers the largest trained weight with a power of two, 'mse' minimises
+    quantisation error; weights-only calibration keeps the init-based bias range."""
+    from hpt.quant import cover_po2, layer_quantizers, optimal_po2_scale_samples
+    rng = np.random.default_rng(0)
+    w = rng.normal(0, 0.3, 50_000).astype("float32")
+    w[0] = 2.7                                   # one outlier
+    kq, bq = layer_quantizers("fixed4", "hidden", "latent", 1.0, {"kernel": w, "rule": "max", "absmax": 2.7})
+    assert kq.s == 4.0 == cover_po2(2.7)
+    kq2, bq2 = layer_quantizers("fixed4", "hidden", "latent", 1.0, {"kernel": w, "rule": "mse", "absmax": 2.7})
+    assert kq2.s == optimal_po2_scale_samples("fixed", 4, w) < kq.s   # MSE accepts clipping the outlier
+    _, bq_init = layer_quantizers("fixed4", "hidden", "latent", 1.0, None)
+    assert bq.s == bq2.s == bq_init.s

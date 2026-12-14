@@ -51,7 +51,15 @@ def parse_args(argv=None):
     p.add_argument("--range-mode", default="init", choices=["init", "calib"],
                    help="quantiser ranges from init std (init) or from a trained FP32 base-width model")
     p.add_argument("--calib-file", default=None,
-                   help="default: calib/<arm>_D<d_base>.npz (made with --save-calib)")
+                   help="default: <calib-dir>/<arm>_D<calib-width>.npz (made with --save-calib)")
+    p.add_argument("--calib-dir", default="calib", help="folder of calibration files (relative to project)")
+    p.add_argument("--calib-width", type=int, default=0,
+                   help="width of the trained model the format is picked from: 0 = d_base, -1 = own width")
+    p.add_argument("--calib-what", default="all", choices=["all", "weights"],
+                   help="weights: re-pick only the weight formats; activation/bias ranges stay init-based")
+    p.add_argument("--calib-rule", default="mse", choices=["mse", "max"],
+                   help="mse: power of two minimising quantisation MSE of the trained weights; "
+                        "max: smallest power of two covering max|w| (no overflow)")
     p.add_argument("--save-calib", default=None, help="save trained layer stats for calibration")
     p.add_argument("--tr-window", type=int, default=20)
     p.add_argument("--eval-test", action="store_true")
@@ -69,12 +77,14 @@ def parse_args(argv=None):
 CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs",
                "max_steps", "batch_size", "warmup_frac", "final_lr_frac", "d_base", "adam_eps",
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
-               "depth_base", "mup_readout", "norm", "weight_decay", "no_bias")
+               "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
+               "calib_what", "calib_rule")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
                       "depth_base": 2, "mup_readout": "legacy",   # v1 runs had legacy readout
-                      "norm": "none", "weight_decay": 0.0, "no_bias": False}
+                      "norm": "none", "weight_decay": 0.0, "no_bias": False, "calib_width": 0,
+                      "calib_what": "all", "calib_rule": "mse"}
 
 
 def run_id(cfg):
@@ -135,12 +145,22 @@ def main(argv=None):
     Xtr, ytr, Xva, yva = d["X_train"], d["y_train"], d["X_val"], d["y_val"]
 
     calib = None
+    result_calib = None
     if args.range_mode == "calib":
-        cpath = args.calib_file or os.path.join(PROJECT_DIR, "calib", f"{args.arm}_D{args.d_base}.npz")
+        cw = {0: args.d_base, -1: args.width}.get(args.calib_width, args.calib_width)
+        cpath = args.calib_file or os.path.join(PROJECT_DIR, args.calib_dir, f"{args.arm}_D{cw}.npz")
         c = np.load(cpath)
-        calib = [{"kernel": c[f"kernel_{i}"], "bias": c[f"bias_{i}"],
-                  "acts": c[f"acts_{i}"] if f"acts_{i}" in c.files else None}
-                 for i in range(args.depth + 1)]
+        calib = []
+        for i in range(args.depth + 1):
+            k = c[f"kernel_{i}"]
+            entry = {"kernel": k, "rule": args.calib_rule,
+                     "absmax": float(c[f"kernel_absmax_{i}"]) if f"kernel_absmax_{i}" in c.files
+                     else float(np.abs(k).max())}
+            if args.calib_what == "all":
+                entry["bias"] = c[f"bias_{i}"]
+                entry["acts"] = c[f"acts_{i}"] if f"acts_{i}" in c.files else None
+            calib.append(entry)
+        result_calib = {"file": cpath, "width": cw, "what": args.calib_what, "rule": args.calib_rule}
     if args.arch == "resmlp":
         from .model import build_resmlp
         model, layer_info = build_resmlp(args.arm, args.width, args.depth, args.precision,
@@ -303,6 +323,7 @@ def main(argv=None):
         "final_val_auc_per_class": vu_pc if (hist["val_auc"] and not diverged) else None,
         "max_train_loss": max_train_loss, "diverged": diverged,
         "history": hist,
+        "calibration": result_calib,
         "transition_rate": {"layers": [l.name for l in qlayers],
                             "windows": {str(s): v for s, v in tr_windows.items()}},
         "wall_time_s": time.time() - t0,
@@ -322,11 +343,16 @@ def main(argv=None):
     if args.save_calib and not diverged:
         _, pre = model(tf.constant(Xva[:8192]), return_hidden=True)
         arrs = {}
+        sub = np.random.default_rng(0)
         for i, (l, z) in enumerate(zip(model.dense_layers, pre)):
-            arrs[f"kernel_{i}"] = l.kernel.numpy()
+            k = l.kernel.numpy().ravel()
+            arrs[f"kernel_absmax_{i}"] = np.abs(k).max()
+            # keep files small at large width: a fixed random subsample is enough for the MSE fit
+            arrs[f"kernel_{i}"] = k if k.size <= 1_000_000 else sub.choice(k, 1_000_000, replace=False)
             arrs[f"bias_{i}"] = l.bias.numpy()
             if i < len(pre) - 1:
-                arrs[f"acts_{i}"] = np.maximum(z.numpy(), 0).ravel()
+                a_ = np.maximum(z.numpy(), 0).ravel()
+                arrs[f"acts_{i}"] = a_ if a_.size <= 1_000_000 else sub.choice(a_, 1_000_000, replace=False)
         os.makedirs(os.path.dirname(os.path.abspath(args.save_calib)), exist_ok=True)
         np.savez(args.save_calib, **arrs)
         result["calib_saved"] = args.save_calib

@@ -15,8 +15,9 @@ import pandas as pd
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CFG_COLS = ["arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs", "d_base",
             "umup_input_lr", "readout_zero_init", "tag", "arch", "depth_scaling", "depth_base",
-            "adam_eps", "mup_readout", "norm", "weight_decay", "no_bias"]
-CACHE_VERSION = 4   # bump when collect() output columns change
+            "adam_eps", "mup_readout", "norm", "weight_decay", "no_bias", "range_mode", "calib_width",
+            "calib_what", "calib_rule"]
+CACHE_VERSION = 5   # bump when collect() output columns change
 
 
 def arm_label(cfg):

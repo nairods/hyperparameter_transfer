@@ -147,6 +147,11 @@ def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None):
     if precision == "fp32":
         return None, None
     wsamp = None if calib is None else calib["kernel"]
+    if calib is not None and calib.get("rule") == "max" and precision not in ("ternary", "binary"):
+        # no-overflow rule: smallest power of two covering the largest trained weight
+        b = _bits(precision)
+        kq = WeightQuantizer("fixed", b, scale_mode, sigma_ref, s=cover_po2(calib["absmax"]))
+        return kq, _bias_quantizer(max(b, MIN_BIAS_BITS), calib)
     if precision in ("ternary", "binary"):
         if role == "hidden":
             kq = WeightQuantizer(precision, None, scale_mode, sigma_ref, samples=wsamp)
@@ -157,11 +162,14 @@ def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None):
         b = _bits(precision)
         kq = WeightQuantizer("fixed", b, scale_mode, sigma_ref, samples=wsamp)
         bias_bits = max(b, MIN_BIAS_BITS)
-    if calib is None:
-        bq = WeightQuantizer("fixed", bias_bits, "latent", sigma_ref=0.25)
-    else:
-        bq = WeightQuantizer("fixed", bias_bits, "latent", s=cover_po2(np.abs(calib["bias"]).max()))
-    return kq, bq
+    return kq, _bias_quantizer(bias_bits, calib)
+
+
+def _bias_quantizer(bias_bits, calib):
+    """Bias range from the calibration model if it carries biases, otherwise the fixed init range."""
+    if calib is None or calib.get("bias") is None:
+        return WeightQuantizer("fixed", bias_bits, "latent", sigma_ref=0.25)
+    return WeightQuantizer("fixed", bias_bits, "latent", s=cover_po2(np.abs(calib["bias"]).max()))
 
 
 def act_quantizer(precision, calib_acts=None):
