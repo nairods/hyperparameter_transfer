@@ -71,6 +71,11 @@ def parse_args(argv=None):
                    help="cosine: no warmup, decay to 0 (Keras CosineDecay, as the HGQ benchmark)")
     p.add_argument("--task", default="multiclass", choices=["multiclass", "qg_vs_wzt"],
                    help="qg_vs_wzt: binary q/g (background) vs W/Z/top (signal), sigmoid output")
+    p.add_argument("--hgq-beta", type=float, default=3e-6, help="HGQ BOPs penalty (precision hgq)")
+    p.add_argument("--hgq-beta-exp", type=float, default=0.0,
+                   help="HGQ beta_eff = beta * (d_base/width)**exp (0: raw beta, as the benchmark)")
+    p.add_argument("--hgq-bw-lr-mult", type=float, default=1.0,
+                   help="Adam LR multiplier of HGQ's trainable bit-width variables")
     p.add_argument("--tag", default="", help="free label stored in the config (e.g. LR source)")
     p.add_argument("--sweep", default="debug")
     p.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "results"))
@@ -84,14 +89,16 @@ CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed
                "max_steps", "batch_size", "warmup_frac", "final_lr_frac", "d_base", "adam_eps",
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
                "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
-               "calib_what", "calib_rule", "hidden_dims", "schedule", "task")
+               "calib_what", "calib_rule", "hidden_dims", "schedule", "task",
+               "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
                       "depth_base": 2, "mup_readout": "legacy",   # v1 runs had legacy readout
                       "norm": "none", "weight_decay": 0.0, "no_bias": False, "calib_width": 0,
                       "calib_what": "all", "calib_rule": "mse", "hidden_dims": "",
-                      "schedule": "warmup_cosine", "task": "multiclass"}
+                      "schedule": "warmup_cosine", "task": "multiclass", "hgq_beta": 3e-6,
+                      "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0}
 
 
 def run_id(cfg):
@@ -180,7 +187,16 @@ def main(argv=None):
                 entry["acts"] = c[f"acts_{i}"] if f"acts_{i}" in c.files else None
             calib.append(entry)
         result_calib = {"file": cpath, "width": cw, "what": args.calib_what, "rule": args.calib_rule}
-    if args.arch == "resmlp":
+    hgq = args.precision == "hgq"
+    if hgq:
+        from .hgq_layers import build_hgq_mlp
+        from .model import layer_plan
+        plan = layer_plan(args.arm, args.width, args.depth, args.d_base, args.hidden_dims,
+                          n_out=n_out, umup_input_lr=args.umup_input_lr,
+                          readout_zero_init=args.readout_zero_init, mup_readout=args.mup_readout)
+        model, layer_info = build_hgq_mlp(plan, args.hgq_beta, args.hgq_beta_exp, args.width,
+                                          args.d_base, args.seed, bw_lr_mult=args.hgq_bw_lr_mult)
+    elif args.arch == "resmlp":
         from .model import build_resmlp
         model, layer_info = build_resmlp(args.arm, args.width, args.depth, args.precision,
                                          args.scale_mode, args.d_base, args.seed,
@@ -223,6 +239,8 @@ def main(argv=None):
             opt.learning_rate.assign(base_lr * lr_factor_t)
         with tf.GradientTape() as tape:
             loss = loss_fn(y, model(x, training=True))
+            if hgq and model.losses:   # HGQ BOPs penalty and bit-width regularisers
+                loss = loss + tf.add_n(model.losses)
         grads = tape.gradient(loss, all_vars)
         i = 0
         for opt, _, vs in group_list:
@@ -280,7 +298,7 @@ def main(argv=None):
 
     init_val_loss, init_val_acc = evaluate(Xva, yva)
     hist = {"epoch": [], "step": [], "train_loss": [], "val_loss": [], "val_acc": [], "val_auc": [],
-            "code_change_epoch": [], "weights": [], "evals": []}
+            "code_change_epoch": [], "weights": [], "evals": [], "bops": [], "kernel_bits": []}
     t0 = time.time()
     step = 0
     diverged = False
@@ -329,6 +347,10 @@ def main(argv=None):
         hist["val_loss"].append(vl)
         hist["val_acc"].append(va)
         hist["weights"].append(weight_stats())
+        if hgq:   # as the benchmark's FreeBOPs / ResetMinMax callbacks (epoch end)
+            hist["bops"].append(model.bops())
+            hist["kernel_bits"].append([l.kernel_bits_mean() for l in model.dense_layers])
+            model.reset_minmax()
         if qlayers:
             c = codes()
             hist["code_change_epoch"].append(changed_frac(prev_epoch_codes, c))
@@ -353,6 +375,7 @@ def main(argv=None):
         "final_val_auc": hist["val_auc"][-1] if (hist["val_auc"] and not diverged) else float("nan"),
         "final_val_auc_per_class": vu_pc if (hist["val_auc"] and not diverged) else None,
         "max_train_loss": max_train_loss, "diverged": diverged,
+        "final_bops": hist["bops"][-1] if hist["bops"] else None,
         "history": hist,
         "calibration": result_calib,
         "transition_rate": {"layers": [l.name for l in qlayers],

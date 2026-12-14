@@ -291,3 +291,49 @@ def test_binary_task_smoke(tmp_path):
                 "--max-steps", "20", "--threads", "0", "--out-dir", str(tmp_path), "--sweep", "t"])
     r = json.load(open(out))
     assert r["layers"][-1]["fan_out"] == 1 and 0.4 < r["final_val_auc"] <= 1.0
+
+
+# ---- legacy HGQ ----
+
+def _hgq(arm, width, **kw):
+    from hpt.hgq_layers import build_hgq_mlp
+    from hpt.model import layer_plan
+    return build_hgq_mlp(layer_plan(arm, width), width=width, **kw)
+
+
+def test_hgq_multiplier_one_equals_plain_hdense():
+    """ScaledHDense with multiplier 1 computes exactly what HGQ's HDense computes"""
+    from HGQ.layers import HDense
+    model, _ = _hgq("sp", 64)
+    x = tf.random.normal((128, 16), seed=1)
+    h_in = model.hgq_layers[0](x, training=False)
+    l = model.dense_layers[0]
+    ref = HDense(64, activation="relu", beta=0.0)
+    ref.build((None, 16))
+    ref.kernel.assign(l.kernel)
+    ref.bias.assign(l.bias)
+    ref.kq.fbw.assign(l.kq.fbw)
+    ref.paq.fbw.assign(l.paq.fbw)
+    np.testing.assert_allclose(l(h_in, training=False).numpy(), ref(h_in, training=False).numpy(), atol=1e-6)
+
+
+def test_hgq_mup_multiplier_lr_and_bops():
+    model, info = _hgq("mup", 256)
+    assert model.dense_layers[-1]._mult == pytest.approx(64 / 256)
+    assert model.dense_layers[1].kernel.lr_mult == pytest.approx(64 / 256)
+    assert all(hasattr(v, "lr_mult") for v in model.trainable_variables)
+    model(tf.random.normal((64, 16)), training=True)
+    assert len(model.losses) >= 4 and model.bops() > 0   # BOPs penalty is connected (functional graph)
+    out, pre = model(tf.random.normal((8, 16)), return_hidden=True)
+    assert out.shape == (8, 5) and len(pre) == 4
+
+
+def test_hgq_beta_width_scaling_and_run_ids():
+    m, _ = _hgq("sp", 256, beta=3e-6, beta_exp=2.0)
+    assert float(m.dense_layers[0].beta) == pytest.approx(3e-6 / 16)
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    a = parse_args(["--arm", "sp", "--width", "64", "--eta0", "0.01"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    legacy = {k: v for k, v in cfg.items() if not k.startswith("hgq_")}
+    assert run_id(cfg) == run_id(legacy)
+    assert run_id({**cfg, "hgq_beta": 3e-5}) != run_id(cfg)
