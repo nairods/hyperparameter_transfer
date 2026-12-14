@@ -242,6 +242,9 @@ def main():
     if df.empty:
         print("no results")
         return
+    # weight-decay runs (v2_prereq side block) are their own arm, as in umup_mechanism.py
+    wd = pd.to_numeric(df.get("weight_decay", 0.0), errors="coerce").fillna(0.0)
+    df.loc[wd > 0, "arm"] = df.loc[wd > 0, "arm"] + "+wd"
     print(f"{len(df)} runs, {int(df['diverged'].sum())} diverged")
     plot_dir = os.path.join(PROJECT_DIR, "plots", a.sweep)
     os.makedirs(plot_dir, exist_ok=True)

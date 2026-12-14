@@ -177,6 +177,37 @@ They track `mup` / `umup` to float rounding (~1e-6 after one step; later diverge
 - **The paper's FP8 success relies on what our setting lacks:** normalisation, weight decay, no biases, and a *floating-point* format that tolerates scale drift.
 - **For fixed point,** μP (or μP stored at unit scale) is the robust choice.
 
+### Re-picking the fixed-point format per width (`v2_latent_repick`)
+`analysis/latent_repick.py`, `plots/v2_latent_repick/`. Calibration models: `sweeps/make_calib.py` → `calib/v2/`.
+
+The `latent` results above freeze each layer's format at the D=64 choice for every width, as a stress test. A practitioner would instead pick the format per model. This study does that:
+- **Calibration:** train the FP32 model at each width (at its η0*) and save its weights.
+- **Re-pick:** choose each layer's weight format (integer bits = log₂ s) from those trained weights, with one of two rules:
+  - **MSE:** the power of two that minimises rounding + clipping error;
+  - **no overflow:** the smallest power of two covering max |w|, as in hls4ml profiling.
+- **QAT:** run it with that fixed format, `--range-mode calib --calib-width -1 --calib-what weights`. Activation and bias ranges are unchanged.
+- **Grid:** SP/μP/u-μP, fixed8/4, D = 32…2048, 21 LRs, 2 seeds; 3,528 runs.
+
+Best val loss at D=2048 (frozen / re-picked MSE / re-picked no-overflow / auto):
+
+| | frozen at D=64 | re-picked (MSE) | re-picked (no overflow) | auto |
+|---|---|---|---|---|
+| SP, fixed4 | 0.6371 | **0.6342** | 0.6696 | 0.6349 |
+| μP, fixed4 | 0.6308 | 0.6302 | 0.6331 | 0.6305 |
+| u-μP, fixed4 | 0.6377 | 0.6344 | 1.609 (no learning) | **0.6328** |
+| u-μP, fixed8 | 0.6357 | **0.6293** | 0.6297 | 0.6290 |
+
+- **Re-picking (MSE) removes most of the frozen-format deficits:**
+  - **u-μP at 8 bits:** it covers u-μP's drifted weights. The quant penalty goes 0.0069 → 0.0005 (as good as `auto`), and the η0* slope goes +0.12 → −0.03.
+  - **SP at 4 bits:** width transfer improves (penalty of η0*(D=32) at D=2048: 0.013 → 0.003).
+- **μP barely changes:** its frozen format was already fine. At small widths the frozen, init-based format is even slightly better (D=64 fixed4: 0.6552 frozen vs 0.6601 re-picked).
+- **"No overflow" is a poor rule at 4 bits:** covering the single largest weight wastes the few bits on outliers.
+  - For u-μP the trained input weights reach |w| ≈ 44, so the rule picks a range of ±64 with a step of 8. Freshly initialised weights (std 1) all round to 0 and the network never starts learning.
+- **Chosen formats** (`chosen_formats.png`):
+  - μP hidden layers need 3–4 fewer integer bits at D=2048 than at D=64 (their weights shrink ∝ 1/√D).
+  - u-μP keeps nearly the same hidden format at all widths, but its input and output layers need 4–7 integer bits because of drift.
+- **Caveat:** the format is chosen from the *trained* FP32 weights, but QAT starts from a *fresh random initialisation*. A warm start from the FP32 weights, the usual practice, would match format and weights. That would likely help the no-overflow rule and the MSE rule at small widths; it is not tested here.
+
 ---
 
 ## Contents
