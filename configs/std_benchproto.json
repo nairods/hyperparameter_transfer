@@ -1,0 +1,117 @@
+{
+  "sweep": "std_benchproto",
+  "_comment": "Benchmark protocol (fastml_large_benchmark 20-epochs profile): 64-32-32 scaled by width/64, Adam constant LR, framework Adam eps, q/g vs W/Z/top. fixed7 = hpt latent fixed-point (not QKeras quantized_bits(7,0)).",
+  "grid": {
+    "hidden_dims": [
+      "64,32,32"
+    ],
+    "task": [
+      "qg_vs_wzt"
+    ],
+    "schedule": [
+      "constant"
+    ],
+    "epochs": [
+      20
+    ],
+    "precision": [
+      "fp32",
+      "fixed7"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0,
+      1,
+      2
+    ],
+    "width": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "arm": [
+      "std_lecun",
+      "sp"
+    ],
+    "adam_eps": [
+      1e-07
+    ]
+  },
+  "eta0": {
+    "std_lecun": {
+      "center": 0.001,
+      "k_min": -10,
+      "k_max": 10,
+      "step": 0.5
+    },
+    "sp": {
+      "center": 0.001,
+      "k_min": -10,
+      "k_max": 10,
+      "step": 0.5
+    },
+    "std_torch": {
+      "center": 0.001,
+      "k_min": -10,
+      "k_max": 10,
+      "step": 0.5
+    }
+  },
+  "extra_grids": [
+    {
+      "grid": {
+        "hidden_dims": [
+          "64,32,32"
+        ],
+        "task": [
+          "qg_vs_wzt"
+        ],
+        "schedule": [
+          "constant"
+        ],
+        "epochs": [
+          20
+        ],
+        "precision": [
+          "fp32",
+          "fixed7"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1,
+          2
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "arm": [
+          "std_torch"
+        ],
+        "adam_eps": [
+          1e-08
+        ]
+      },
+      "eta0": {
+        "std_torch": {
+          "center": 0.001,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        }
+      }
+    }
+  ]
+}

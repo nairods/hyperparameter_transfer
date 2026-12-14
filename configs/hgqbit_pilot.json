@@ -1,0 +1,15 @@
+{
+  "sweep": "hgqbit_pilot",
+  "_comment": "Timing pilot for the side project (BitNet, legacy HGQ, benchmark protocol) and check that condor jobs run the worktree's code.",
+  "grid": {"arm": ["mup", "std_glorot"], "width": [64, 256, 1024], "precision": ["bitnet_bin", "bitnet_tern", "hgq"],
+           "scale_mode": ["latent"], "seed": [0]},
+  "eta0": {"mup": {"center": 0.0078125, "k_min": 0, "k_max": 0},
+           "std_glorot": {"center": 0.0078125, "k_min": 0, "k_max": 0}},
+  "fixed": {"epochs": 15},
+  "extra_grids": [
+    {"grid": {"arm": ["std_lecun"], "width": [64, 1024], "precision": ["fp32", "fixed7"], "scale_mode": ["latent"],
+              "seed": [0], "hidden_dims": ["64,32,32"], "task": ["qg_vs_wzt"], "schedule": ["constant"],
+              "adam_eps": [1e-07], "epochs": [20]},
+     "eta0": {"std_lecun": {"center": 0.001, "k_min": 0, "k_max": 0}}}
+  ]
+}
