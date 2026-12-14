@@ -8,12 +8,16 @@ CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300",
                "#7a5c1e"]   # 9th: for the 9-arm order (umup+norm)
 ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo", "mup_u", "umup_m", "mup+norm", "umup+norm",
              "mup+norm+wd", "umup+norm+wd"]
+ARM_ORDER += ["std_lecun", "std_glorot", "std_torch"]   # side project: framework-default init
 ARM_LABEL = {"sp": "SP", "sp_sqrtD": r"SP, $\eta_0\sqrt{d_{base}/D}$", "mup": r"$\mu$P", "umup": r"u-$\mu$P",
              "umup_fo": r"u-$\mu$P, input $\eta/\sqrt{\rm fan_{out}}$",
              "mup_u": r"$\mu$P stored at unit scale", "umup_m": r"u-$\mu$P stored like $\mu$P",
              "mup+norm": r"$\mu$P + norm, no bias", "umup+norm": r"u-$\mu$P + norm, no bias",
              "mup+norm+wd": r"$\mu$P + norm, no bias, WD", "umup+norm+wd": r"u-$\mu$P + norm, no bias, WD"}
 PRECISION_ORDER = ["fp32", "fixed8", "fixed6", "fixed4", "fixed3", "fixed2", "ternary", "binary"]
+ARM_LABEL.update({"std_lecun": "Keras lecun_uniform", "std_glorot": "Keras glorot_uniform (HGQ)",
+                  "std_torch": "PyTorch default"})
+PRECISION_ORDER += ["fixed7", "bitnet_bin", "bitnet_tern", "hgq"]   # side project
 
 
 def width_colors(widths):
@@ -24,7 +28,7 @@ def width_colors(widths):
 
 
 def precision_colors(precisions):
-    return {p: CATEGORICAL[PRECISION_ORDER.index(p)] for p in precisions}
+    return {p: CATEGORICAL[PRECISION_ORDER.index(p) % len(CATEGORICAL)] for p in precisions}
 
 
 def apply():
