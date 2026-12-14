@@ -28,6 +28,9 @@ These hold for both the original (v1) and the corrected (v2) settings; see the v
   - Its η0* rises with width (up to D^+0.5), and its optimum moves down with fewer bits.
   - Its unit scale is lost during training: there are no normalisation layers and no weight decay to hold it, and the input-layer weights and biases get a large LR.
   - The u-μP paper's input-LR rule halves the drift in FP32 but makes width transfer worse.
+  - **This is not an implementation error** (see "Why μP beats u-μP under quantisation here"). μP stored at unit scale is exactly equivalent to μP, and it is the best variant on the 4-bit frozen grid.
+  - **The cause is u-μP's per-layer constants:** its input layer and biases get 5.6× and 22× μP's effective LR.
+  - **Normalisation fixes the activations but inflates the weights**, which saturates a frozen fixed-point grid.
 - **Finite width:** μP transfers down to D = 4 in FP32 and at 8 bits. At 4 bits and ternary/binary, targets below D ≈ 32–256 deviate.
 - **Depth needs depth-μP:** with branch multiplier and block LR × √(L_base/L), η0* is stable for 1–32 residual blocks. Without it, deep networks degrade and have no stable optimum.
 - **Practical recipe for hls4ml/QKeras models:**
@@ -121,6 +124,59 @@ After review, two settings were corrected. All core studies were rerun with them
 
 The detailed sections under **Results** below show the v1 runs. They are reproduced by the v2 runs within noise for D ≥ 16.
 
+### Why μP beats u-μP under quantisation here (mechanism study)
+`analysis/umup_mechanism.py`, `plots/umup_mechanism/`. Sweeps: `v2_swap`, `v2_pilot_prereq`, `v2_prereq`.
+
+**1. Our u-μP matches the paper** (Blake et al. 2024, Table 2):
+
+| | paper | ours |
+|---|---|---|
+| hidden | mult 1/√fan_in, std 1, LR η/√fan_in | same |
+| output | mult 1/fan_in, std 1, LR η | same |
+| input | embedding lookup: mult 1, LR η/√fan_out | dense layer: unit-scaling mult 1/√16, LR η (paper rule: `--umup-input-lr fan_out`) |
+| nonlinearity | unit-scaled | ReLU's √2 gain folded into the next multiplier |
+| backward scaling, unit-scaled loss | yes | no (they only rescale gradients; Adam is invariant to that) |
+| biases / norm layers / weight decay | none / non-trainable norms / independent AdamW (stated prerequisites) | biases / none / none (as in hls4ml models) |
+
+**2. The change of reference is exact in our code.** Two twin arms are built with the abc-symmetry (A←Aθ, B←B/θ, C←C/θ per tensor):
+- `mup_u`: μP training stored at unit scale;
+- `umup_m`: u-μP training stored like μP.
+
+They track `mup` / `umup` to float rounding (~1e-6 after one step; later divergence grows exactly like a 1e-7 perturbation of the same model). In the FP32 sweeps they give the same best loss (0.6259 vs 0.6257; 0.6289 vs 0.6288).
+
+**3. But u-μP ≠ μP: it fixes the O(1) constants differently.** Both have the same width exponents, so both transfer in FP32. At their own FP32 optima (η0* ratio ≈ 22), u-μP's per-step updates relative to μP's are:
+
+| layer | input | hidden | output | biases |
+|---|---|---|---|---|
+| u-μP / μP | **5.6×** | 0.49× | 0.35× | **22×** |
+
+**4. Storage vs constants decomposition** (D=2048; quant penalty = best loss quantised − best loss FP32):
+
+| | μP | μP stored at unit scale (`mup_u`) | u-μP constants, μP storage (`umup_m`) | u-μP |
+|---|---|---|---|---|
+| quant penalty, fixed8 frozen grid | 0.0006 | 0.0009 | 0.0066 | 0.0069 |
+| quant penalty, fixed4 frozen grid | 0.0049 | **0.0040** | 0.0084 | 0.0090 |
+| best loss, fixed4 frozen grid | 0.6308 | **0.6298** | 0.6374 | 0.6377 |
+| max \|bias\| at η* (fixed4 latent) | 1.3 | 1.3 | 40 | 41 |
+| activations clipped (fixed4 latent) | 2.8% | 2.9% | 15.7% | 15.8% |
+
+- **The constants cause u-μP's deficit:** the input-layer and bias LRs are 5.6× and 22× μP's. Biases drift to ±25–55, activations to RMS 5–18, and about 15% of activations are clipped.
+- **The unit-scale storage itself is neutral to slightly helpful.** With μP's constants, unit storage is the best variant on the 4-bit frozen grid. The original intuition holds, but the effect is small.
+- **Under `auto` the storage makes no difference** (the grid follows the weights).
+- **Correction to the intuition:** u-μP standardises weights, not updates. In any μP-family parametrisation a hidden weight's relative update must shrink as 1/√D.
+
+**5. The paper's prerequisites** (non-trainable RMS norm on every hidden pre-activation, no biases, optional independent weight decay):
+- **Activations are fixed:** pre-activation RMS is exactly 1 and nothing is clipped. In FP32 and with the `auto` scale, u-μP+norm is then as good as μP (fixed4 auto quant penalty 0.0035 vs μP 0.0046).
+- **Weights are not fixed:** normalisation makes the forward pass blind to the weight scale, so u-μP's large Adam steps on unit-scale weights inflate the stored weights. Max weight RMS at η* reaches 20 (FP32), 31–35 (auto) and **270–460 (frozen grid)**.
+- **A frozen fixed-point grid saturates:** u-μP+norm collapses on the frozen grid (best loss 0.674 at fixed4, 0.662 at fixed8). Weight decay λ = 2⁻¹³ does not prevent it.
+- **μP+norm keeps weight RMS < 1.4** and is fine everywhere. It is slightly worse than μP with biases (FP32 0.6267 vs 0.6259).
+
+**Bottom line:**
+- **Not an implementation error.** μP and u-μP are the same up to per-layer O(1) constants.
+- **Those constants decide fixed-point robustness.** u-μP's unit constants give the width-independent parameters (input layer, biases) large steps.
+- **The paper's FP8 success relies on what our setting lacks:** normalisation, weight decay, no biases, and a *floating-point* format that tolerates scale drift.
+- **For fixed point,** μP (or μP stored at unit scale) is the robust choice.
+
 ---
 
 ## Contents
@@ -178,8 +234,16 @@ Each layer computes `y = multiplier · (x @ Q(W)) + b`, with `W ~ N(0, std²)` a
 
 ### Quantisation (`hpt/quant.py`, QKeras)
 Weights are quantised as `W_q = s · Q(W/s)`, where `Q` is a unit-format QKeras quantiser (`quantized_bits(b,0)`, `ternary`, `binary`) with straight-through gradients.
-- **`--scale-mode latent`** ("frozen grid"): s is a power of two, chosen once at the base width (MSE-optimal for that layer's initial weights) and kept for all widths. This models a fixed `ap_fixed` format chosen in advance. Under SP/μP the weights shrink like 1/√D, so the grid becomes relatively coarse at large D; under u-μP the weights stay at unit scale.
-- **`--scale-mode auto`**: QKeras `alpha="auto_po2"` (fixed point) or `"auto"` (ternary/binary). A per-channel power-of-two scale is recomputed from the current weights.
+- **`--scale-mode latent`** ("frozen grid"): s is a power of two, chosen once and kept for all widths and all of training. It is the value that is MSE-optimal for that layer's initial weights at the base width D=64.
+  - **What it models:** one fixed `ap_fixed<b,i>` format per layer, decided in advance. This is what writing `quantized_bits(b, i)` and deploying with hls4ml gives.
+  - **Purpose:** the hardware view. Does the LR still transfer when the number format cannot adapt?
+  - **Effect on each parametrisation:** under SP/μP the stored weights shrink like 1/√D, so the grid becomes relatively coarse at large D. Under u-μP the weights stay at unit scale and the grid fits, but its per-step updates shrink relative to the grid step.
+- **`--scale-mode auto`**: QKeras `alpha="auto_po2"` (fixed point) or `alpha="auto"` (ternary/binary). A power-of-two scale is recomputed for every output neuron at every step, from the current weights.
+  - **Deployment:** after training the scales are frozen and become per-neuron bit shifts.
+  - **Purpose:** standard QKeras practice, and approximately scale-invariant. It removes the grid-mismatch effect, leaving the parametrisation's own behaviour.
+- **Where each mode is used:** every quantised setting (fixed8/6/4/2, ternary, binary) is run in both modes, which separates parametrisation effects from grid effects.
+  - Only the *weight* grid differs between the two modes; activations and biases use fixed ranges in both.
+  - For ternary/binary, the 8-bit input/output layers use the same mode.
 - **Activations:** `quantized_relu(b)` with a fixed power-of-two range.
 - **Biases:** at least 8 bits.
 - **`ternary`/`binary` precisions:** only the hidden layers are ternary/binary. The input/output layers and activations are 8-bit. `fixed2` means 2-bit weights *and* 2-bit activations.

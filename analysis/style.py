@@ -6,11 +6,13 @@ WIDTH_RAMP = ["#86b6ef", "#6da7ec", "#3987e5", "#2a78d6", "#256abf", "#1c5cab", 
               "#0d366b"]
 CATEGORICAL = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948",
                "#7a5c1e"]   # 9th: for the 9-arm order (umup+norm)
-ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo", "mup_u", "umup_m", "mup+norm", "umup+norm"]
+ARM_ORDER = ["sp", "sp_sqrtD", "mup", "umup", "umup_fo", "mup_u", "umup_m", "mup+norm", "umup+norm",
+             "mup+norm+wd", "umup+norm+wd"]
 ARM_LABEL = {"sp": "SP", "sp_sqrtD": r"SP, $\eta_0\sqrt{d_{base}/D}$", "mup": r"$\mu$P", "umup": r"u-$\mu$P",
              "umup_fo": r"u-$\mu$P, input $\eta/\sqrt{\rm fan_{out}}$",
              "mup_u": r"$\mu$P stored at unit scale", "umup_m": r"u-$\mu$P stored like $\mu$P",
-             "mup+norm": r"$\mu$P + norm, WD, no bias", "umup+norm": r"u-$\mu$P + norm, WD, no bias"}
+             "mup+norm": r"$\mu$P + norm, no bias", "umup+norm": r"u-$\mu$P + norm, no bias",
+             "mup+norm+wd": r"$\mu$P + norm, no bias, WD", "umup+norm+wd": r"u-$\mu$P + norm, no bias, WD"}
 PRECISION_ORDER = ["fp32", "fixed8", "fixed6", "fixed4", "fixed3", "fixed2", "ternary", "binary"]
 
 

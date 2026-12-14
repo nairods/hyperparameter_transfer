@@ -25,7 +25,7 @@ import pandas as pd
 from .analyze import PROJECT_DIR, collect, optimum_table
 
 SWEEPS = "v2_phase1_fp32,v2_phase2_fixed,v2_swap,v2_prereq"
-VARIANTS = ["mup", "mup_u", "umup_m", "umup", "mup+norm", "umup+norm"]
+VARIANTS = ["mup", "mup_u", "umup_m", "umup", "mup+norm", "umup+norm", "mup+norm+wd", "umup+norm+wd"]
 SETTINGS = [("fp32", "latent"), ("fixed8", "latent"), ("fixed8", "auto"), ("fixed4", "latent"),
             ("fixed4", "auto")]
 WIDTHS = [32, 64, 128, 256, 512, 1024, 2048]
@@ -37,6 +37,8 @@ def load():
         if os.path.isdir(os.path.join(PROJECT_DIR, "results", s)):
             frames.append(collect(s))
     df = pd.concat(frames, ignore_index=True)
+    wd = pd.to_numeric(df.get("weight_decay", 0.0), errors="coerce").fillna(0.0)
+    df.loc[wd > 0, "arm"] = df.loc[wd > 0, "arm"] + "+wd"
     df = df[(df["tag"].fillna("") == "") & df.arm.isin(VARIANTS) & df.width.isin(WIDTHS)]
     keep = pd.Series(False, index=df.index)
     for prec, mode in SETTINGS:
@@ -188,6 +190,8 @@ def main():
         at["max_bias"] = at[[c for c in at.columns if c.startswith("b_absmax_")]].max(axis=1)
         cc = [c for c in ("act_clip_0", "act_clip_1", "act_clip_2") if c in at.columns]
         at["act_clip"] = at[cc].mean(axis=1)
+        wc = [c for c in ("w_rms_0", "w_rms_1", "w_rms_2", "w_rms_3") if c in at.columns]
+        at["max_w_rms"] = at[wc].max(axis=1)
         at.to_csv(os.path.join(out_dir, "scale_stats_at_optimum.csv"), index=False)
         mets = [("hidden_pre_rms", "hidden pre-activation RMS"), ("max_bias", "max |bias|"),
                 ("act_clip", "activations clipped")]
@@ -210,7 +214,7 @@ def main():
         plt.close(fig)
         with pd.option_context("display.width", 220):
             print("\n== scale stats (mean over widths)\n" +
-                  at.groupby(["precision", "scale_mode", "arm"])[["hidden_pre_rms", "max_bias", "act_clip"]]
+                  at.groupby(["precision", "scale_mode", "arm"])[["hidden_pre_rms", "max_bias", "act_clip", "max_w_rms"]]
                   .mean().round(3).to_string())
     print("saved to", out_dir)
 
