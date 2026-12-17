@@ -1,6 +1,6 @@
 {
   "sweep": "hgqbit_hgq",
-  "_comment": "Legacy HGQ 0.2.6 under std_glorot / SP / muP / u-muP. beta in {3e-7,3e-6,3e-5} raw, plus 3e-6 scaled by (64/D)^2. Seed 0.",
+  "_comment": "Legacy HGQ 0.2.6 under std_glorot / SP / muP / u-muP. beta in {3e-7,3e-6,3e-5} raw, plus 3e-6 scaled by (64/D)^2. Seed 0. Follow-up 2026-12-17: seeds 1-2 for beta=3e-7 and for beta*(64/D)^2.",
   "grid": {
     "arm": [
       "std_glorot",
@@ -84,13 +84,72 @@
           "latent"
         ],
         "seed": [
-          0
+          0,
+          1,
+          2
         ],
         "hgq_beta": [
           3e-06
         ],
         "hgq_beta_exp": [
           2.0
+        ]
+      },
+      "eta0": {
+        "std_glorot": {
+          "center": 0.0078125,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        },
+        "sp": {
+          "center": 0.0078125,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0078125,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.25,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "std_glorot",
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "hgq"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          1,
+          2
+        ],
+        "hgq_beta": [
+          3e-07
         ]
       },
       "eta0": {

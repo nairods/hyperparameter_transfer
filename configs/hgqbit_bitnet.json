@@ -1,6 +1,6 @@
 {
   "sweep": "hgqbit_bitnet",
-  "_comment": "BitNet binary / 1.58-bit (TF port of the benchmark's BitLinear, Q1.7 beta) under std_torch / SP / muP / u-muP. Seed 0; extra seeds near eta* afterwards.",
+  "_comment": "BitNet binary / 1.58-bit (TF port of the benchmark's BitLinear, Q1.7 beta) under std_torch / SP / muP / u-muP. Seed 0; extra seeds near eta* afterwards. Follow-up 2026-12-17: seeds 1-2 and 4 lower LR points (k_min -14) for all arms.",
   "grid": {
     "arm": [
       "std_torch",
@@ -24,31 +24,33 @@
       "latent"
     ],
     "seed": [
-      0
+      0,
+      1,
+      2
     ]
   },
   "eta0": {
     "std_torch": {
       "center": 0.0078125,
-      "k_min": -10,
+      "k_min": -14,
       "k_max": 10,
       "step": 0.5
     },
     "sp": {
       "center": 0.0078125,
-      "k_min": -10,
+      "k_min": -14,
       "k_max": 10,
       "step": 0.5
     },
     "mup": {
       "center": 0.0078125,
-      "k_min": -10,
+      "k_min": -14,
       "k_max": 10,
       "step": 0.5
     },
     "umup": {
       "center": 0.25,
-      "k_min": -10,
+      "k_min": -14,
       "k_max": 10,
       "step": 0.5
     }
