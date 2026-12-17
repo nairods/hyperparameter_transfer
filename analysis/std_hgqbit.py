@@ -83,7 +83,8 @@ def load_ref(sweep, ref_root):
 
 
 def beta_variant(df):
-    return df.apply(lambda r: f"beta{r['hgq_beta']:.0e}" + (f"x(64/D)^{r['hgq_beta_exp']:g}"
+    """file-name safe label: beta3e-06, or beta3e-06_wexp2 for beta * (d_base/D)**2"""
+    return df.apply(lambda r: f"beta{r['hgq_beta']:.0e}" + (f"_wexp{r['hgq_beta_exp']:g}"
                                                          if r["hgq_beta_exp"] else ""), axis=1)
 
 
