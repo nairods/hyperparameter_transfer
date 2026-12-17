@@ -76,6 +76,9 @@ def parse_args(argv=None):
                    help="HGQ beta_eff = beta * (d_base/width)**exp (0: raw beta, as the benchmark)")
     p.add_argument("--hgq-bw-lr-mult", type=float, default=1.0,
                    help="Adam LR multiplier of HGQ's trainable bit-width variables")
+    p.add_argument("--diag", action="store_true",
+                   help="record gradient / update / scale / activation sizes at diagnostic steps "
+                        "(steps 0-9, after epochs 1 and 5, last step); see hpt/diagnostics.py")
     p.add_argument("--tag", default="", help="free label stored in the config (e.g. LR source)")
     p.add_argument("--sweep", default="debug")
     p.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "results"))
@@ -90,7 +93,7 @@ CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
                "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
                "calib_what", "calib_rule", "hidden_dims", "schedule", "task",
-               "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult")
+               "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "diag")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
@@ -98,7 +101,7 @@ HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_sca
                       "norm": "none", "weight_decay": 0.0, "no_bias": False, "calib_width": 0,
                       "calib_what": "all", "calib_rule": "mse", "hidden_dims": "",
                       "schedule": "warmup_cosine", "task": "multiclass", "hgq_beta": 3e-6,
-                      "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0}
+                      "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0, "diag": False}
 
 
 def run_id(cfg):
@@ -251,6 +254,13 @@ def main(argv=None):
                 k.assign(k * (1.0 - args.weight_decay * lr_factor_t))
         return loss
 
+    diag_step, diag_steps = None, set()
+    if args.diag:
+        from .diagnostics import make_diag_step
+        diag_step = make_diag_step(model, group_list, loss_fn, hgq, args.weight_decay, kernels)
+        diag_steps = set(range(min(10, total_steps))) | {
+            s_ for s_ in (steps_per_epoch, 5 * steps_per_epoch, total_steps - 1) if s_ < total_steps}
+
     @tf.function
     def eval_batch(x, y):
         logits = model(x, training=False)
@@ -298,7 +308,8 @@ def main(argv=None):
 
     init_val_loss, init_val_acc = evaluate(Xva, yva)
     hist = {"epoch": [], "step": [], "train_loss": [], "val_loss": [], "val_acc": [], "val_auc": [],
-            "code_change_epoch": [], "weights": [], "evals": [], "bops": [], "kernel_bits": []}
+            "code_change_epoch": [], "weights": [], "evals": [], "bops": [], "kernel_bits": [],
+            "diag": []}
     t0 = time.time()
     step = 0
     diverged = False
@@ -320,7 +331,11 @@ def main(argv=None):
             in_window = [s for s in tr_starts if s <= step < s + args.tr_window]
             if in_window:
                 before = codes()
-            loss = float(train_step(tf.constant(Xtr[idx]), tf.constant(ytr[idx]), f_lr))
+            if step in diag_steps:
+                loss, rec = diag_step(tf.constant(Xtr[idx]), tf.constant(ytr[idx]), f_lr)
+                hist["diag"].append({"step": step, "epoch": epoch, "lr_factor": float(f_lr), **rec})
+            else:
+                loss = float(train_step(tf.constant(Xtr[idx]), tf.constant(ytr[idx]), f_lr))
             if in_window:
                 tr_windows[in_window[0]].append(changed_frac(before, codes()))
             step += 1

@@ -337,3 +337,22 @@ def test_hgq_beta_width_scaling_and_run_ids():
     legacy = {k: v for k, v in cfg.items() if not k.startswith("hgq_")}
     assert run_id(cfg) == run_id(legacy)
     assert run_id({**cfg, "hgq_beta": 3e-5}) != run_id(cfg)
+
+
+# ---- training diagnostics (--diag) ----
+
+def test_diag_keeps_run_ids_and_records(tmp_path):
+    import json
+    from hpt.train import CONFIG_KEYS, main, parse_args, run_id
+    a = parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    assert run_id(cfg) == run_id({k: v for k, v in cfg.items() if k != "diag"})
+    for w in (32, 64):
+        out = main(["--arm", "mup", "--width", str(w), "--eta0", "0.01", "--precision", "fixed4",
+                    "--scale-mode", "auto", "--max-steps", "12", "--threads", "0", "--diag",
+                    "--out-dir", str(tmp_path), "--sweep", "d"])
+        d = json.load(open(out))["history"]["diag"]
+        assert [x["step"] for x in d] == list(range(10)) + [11]
+        kinds = {v["kind"] for v in d[0]["vars"]}
+        assert kinds == {"kernel", "bias"} and len(d[0]["layers"]) == 4
+        assert all(l["scale_mean"] > 0 and l["grad_act_rms"] > 0 for l in d[0]["layers"])
