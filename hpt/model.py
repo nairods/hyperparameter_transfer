@@ -97,7 +97,8 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
 
 
 def layer_plan(arm, width, depth=3, d_base=64, hidden_dims="", n_in=16, n_out=5,
-               umup_input_lr="const", readout_zero_init=False, mup_readout="base"):
+               umup_input_lr="const", readout_zero_init=False, mup_readout="base",
+               hidden_lr_exp=1.0):
     """[(role, fan_in, fan_out, rule, ref_rule), ...] of an MLP. ref_rule: the same tensor at the base
     width (the latent quantiser grid is frozen there).
 
@@ -121,7 +122,8 @@ def layer_plan(arm, width, depth=3, d_base=64, hidden_dims="", n_in=16, n_out=5,
             lw, lb = (fan_out, bfo) if role == "input" else (fan_in, bfi)
             ref_fan_in, ref_fan_out = bfi, bfo
         rule = get_tensor_rule(arm, role, fan_in, fan_out, lw, lb, umup_input_lr,
-                               readout_zero_init, mup_readout=mup_readout)
+                               readout_zero_init, mup_readout=mup_readout,
+                               hidden_lr_exp=hidden_lr_exp)
         ref_rule = get_tensor_rule(arm, role, ref_fan_in, ref_fan_out, lb, lb, umup_input_lr,
                                    readout_zero_init=False)
         plan.append((role, fan_in, fan_out, rule, ref_rule))
@@ -130,14 +132,14 @@ def layer_plan(arm, width, depth=3, d_base=64, hidden_dims="", n_in=16, n_out=5,
 
 def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base=64, seed=0,
               n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None,
-              mup_readout="base", norm="none", use_bias=True, hidden_dims=""):
+              mup_readout="base", norm="none", use_bias=True, hidden_dims="", hidden_lr_exp=1.0):
     """calib: optional list (one per dense layer) of {"kernel", "bias", "acts"} from a trained FP32
     model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges.
     hidden_dims: see layer_plan."""
     layers, info, act_qs = [], [], []
     for i, (role, fan_in, fan_out, rule, ref_rule) in enumerate(layer_plan(
             arm, width, depth, d_base, hidden_dims, n_in, n_out, umup_input_lr, readout_zero_init,
-            mup_readout)):
+            mup_readout, hidden_lr_exp)):
         lc = None if calib is None else calib[i]
         kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
         if role != "output":
@@ -151,4 +153,14 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
                      "act_s": act_qs[-1].s if role != "output" and act_qs[-1] is not None else None})
     model = MLP(layers, act_qs, norm=norm)
     model.build((None, n_in))
+    refresh_epoch_scales(model)
     return model, info
+
+
+def refresh_epoch_scales(model):
+    """Recompute the frozen per-channel scales of "auto_epoch" weight quantisers (at build and at
+    every epoch start)."""
+    for l in model.dense_layers:
+        kq = getattr(l, "kernel_quantizer", None)
+        if getattr(kq, "scale_mode", None) == "auto_epoch":
+            kq.refresh(l.kernel)

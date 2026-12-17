@@ -35,9 +35,10 @@ def _bits(precision):
 
 
 def make_unit_quantizer(kind, bits=None, auto=False):
-    """Unit-format QKeras quantiser. kind in {"fixed", "ternary", "binary", "relu"}."""
+    """Unit-format QKeras quantiser. kind in {"fixed", "ternary", "binary", "relu"}.
+    auto: False, True (power-of-two auto scale) or "float" (fixed point: float auto scale)."""
     if kind == "fixed":
-        return quantized_bits(bits, 0, alpha="auto_po2" if auto else 1)
+        return quantized_bits(bits, 0, alpha=("auto" if auto == "float" else "auto_po2") if auto else 1)
     if kind == "ternary":
         return ternary(alpha="auto" if auto else 1)
     if kind == "binary":
@@ -91,13 +92,24 @@ def cover_po2(max_abs, floor=2.0 ** -3):
     return max(floor, 2.0 ** math.ceil(math.log2(max(max_abs, 1e-12) * 1.0001)))
 
 
+AUTO_VARIANTS = ("auto_float", "auto_tensor", "auto_epoch")   # side studies; fixed point only
+
+
 class WeightQuantizer:
-    """Callable W -> s * Q(W / s) with STE, plus integer-code extraction for transition rates."""
+    """Callable W -> s * Q(W / s) with STE, plus integer-code extraction for transition rates.
+
+    scale_mode: "latent" (fixed power-of-two scale), "auto" (QKeras auto_po2 per output channel,
+    every step), and the variants "auto_float" (QKeras float auto scale per channel),
+    "auto_tensor" (auto_po2 with one scale per tensor), "auto_epoch" (per-channel auto_po2 scale
+    frozen between refresh() calls, i.e. recomputed once per epoch)."""
 
     def __init__(self, kind, bits=None, scale_mode="latent", sigma_ref=None, samples=None, s=None):
         self.kind, self.bits, self.scale_mode = kind, bits, scale_mode
-        auto = scale_mode == "auto"
-        self.q = make_unit_quantizer(kind, bits, auto=auto)
+        if scale_mode in AUTO_VARIANTS and kind != "fixed":
+            raise ValueError(f"scale_mode {scale_mode} is implemented for fixed point only")
+        auto = scale_mode == "auto" or scale_mode in AUTO_VARIANTS
+        self.q = make_unit_quantizer(kind, bits, auto="float" if scale_mode == "auto_float" else auto)
+        self.epoch_scale = None
         if auto:
             self.s = 1.0
         elif s is not None:
@@ -112,11 +124,39 @@ class WeightQuantizer:
         self.lsb = 2.0 ** -(bits - 1) if kind == "fixed" else 1.0
 
     def __call__(self, w):
+        if self.scale_mode == "auto_tensor":
+            return tf.reshape(self.q(tf.reshape(w, (-1, 1))), tf.shape(w))
+        if self.scale_mode == "auto_epoch":
+            if self.epoch_scale is None:     # before the first refresh (model build): live auto scale
+                return self.q(w)
+            return w + tf.stop_gradient(self._frozen(w)[0] - w)
         return self.s * self.q(w / self.s)
 
     def codes(self, w):
         """Discrete codes of the quantised weights (exact integers in latent mode)."""
+        if self.scale_mode == "auto_epoch":
+            return self._frozen(w)[1] if self.epoch_scale is not None else self.q(w)
+        if self.scale_mode == "auto_tensor":
+            return self(w)
         return tf.round(self.q(w / self.s) / self.lsb) if self.scale_mode == "latent" else self.q(w / self.s)
+
+    def refresh(self, w):
+        """auto_epoch: recompute the per-channel auto_po2 scale from the current weights."""
+        self.q(w)
+        s = tf.cast(self.q.scale, tf.float32)
+        if self.epoch_scale is None:
+            self.epoch_scale = tf.Variable(s, trainable=False, name="epoch_scale")
+        else:
+            self.epoch_scale.assign(s)
+
+    def _frozen(self, w):
+        """QKeras quantized_bits(alpha=auto_po2) rounding with the frozen scale: (W_q, integer codes)."""
+        m = 2.0 ** (self.bits - 1)
+        levels = (2 ** (self.bits - 1) - 1) * 2 if self.q.symmetric else 2 ** self.bits - 1
+        step = self.epoch_scale / m
+        v = tf.minimum(tf.floor(tf.abs(w) / step + 0.5), levels / 2)
+        z = tf.sign(w) * v
+        return step * z, z
 
     def describe(self):
         return {"kind": self.kind, "bits": self.bits, "scale_mode": self.scale_mode, "s": self.s,

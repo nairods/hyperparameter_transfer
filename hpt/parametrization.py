@@ -49,12 +49,16 @@ class TensorRule:
 
 
 def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
-                    umup_input_lr="const", readout_zero_init=False, mup_readout="base"):
+                    umup_input_lr="const", readout_zero_init=False, mup_readout="base",
+                    hidden_lr_exp=1.0):
     """Return the TensorRule for one dense layer.
 
     umup_input_lr: "const" (muP / muS style, default) or "fan_out" (u-muP paper's eta/sqrt(fan_out)).
     readout_zero_init: zero-initialise the output kernel (TP-V recommendation) in mup / umup.
     mup_readout: "base" (default, muP-correct readout std 1/sqrt(d_base)) or "legacy" (v1: 1/sqrt(D)).
+    hidden_lr_exp: muP hidden-layer LR multiplier (d_base/fan_in)**hidden_lr_exp; 1.0 is muP, 0.5 keeps
+        the update relative to the weight scale (1/sqrt(fan_in)) width-independent, the candidate rule
+        for auto-scaled quantisers whose grid step follows |W|. Affects mup (and mup_u) only.
     """
     if arm not in ARMS:
         raise ValueError(f"unknown arm {arm!r}; choose from {ARMS}")
@@ -64,7 +68,7 @@ def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
         # exact abc-symmetry of an existing arm (Tensor Programs V, J.2.1): same Adam dynamics,
         # different stored scale. Biases are unaffected.
         kw = dict(umup_input_lr=umup_input_lr, readout_zero_init=readout_zero_init,
-                  mup_readout=mup_readout)
+                  mup_readout=mup_readout, hidden_lr_exp=hidden_lr_exp)
         m = get_tensor_rule("mup", role, fan_in, fan_out, width, d_base, **kw)
         if arm == "mup_u":
             src, theta = m, m.init_std                 # stored std -> 1
@@ -94,7 +98,7 @@ def get_tensor_rule(arm, role, fan_in, fan_out, width, d_base=64,
         if role == "input":
             return TensorRule(1.0 / math.sqrt(fan_in), 1.0, 1.0, 1.0)
         if role == "hidden":
-            return TensorRule(gain / math.sqrt(fan_in), 1.0, d_base / fan_in, 1.0)
+            return TensorRule(gain / math.sqrt(fan_in), 1.0, (d_base / fan_in) ** hidden_lr_exp, 1.0)
         # readout: multiplier d_base/D and a width-independent stored std 1/sqrt(d_base), so the
         # effective readout weights scale as 1/D (muP). "legacy" (v1 results) used std 1/sqrt(D),
         # i.e. effective weights ~ D^(-3/2).

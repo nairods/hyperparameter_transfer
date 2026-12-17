@@ -356,3 +356,65 @@ def test_diag_keeps_run_ids_and_records(tmp_path):
         kinds = {v["kind"] for v in d[0]["vars"]}
         assert kinds == {"kernel", "bias"} and len(d[0]["layers"]) == 4
         assert all(l["scale_mean"] > 0 and l["grad_act_rms"] > 0 for l in d[0]["layers"])
+
+
+# ---- study 1: auto-scale quantisation ----
+
+def test_hidden_lr_exp():
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    for D in (64, 256, 1024):
+        assert get_tensor_rule("mup", "hidden", D, D, D, 64, hidden_lr_exp=1.0) == get_tensor_rule("mup", "hidden", D, D, D, 64)
+        r = get_tensor_rule("mup", "hidden", D, D, D, 64, hidden_lr_exp=0.5)
+        assert r.lr_mult == pytest.approx(math.sqrt(64 / D))
+        for role, fi, fo in (("input", 16, D), ("output", D, 5)):   # only hidden layers change
+            assert get_tensor_rule("mup", role, fi, fo, D, 64, hidden_lr_exp=0.5) == get_tensor_rule("mup", role, fi, fo, D, 64)
+    assert get_tensor_rule("sp", "hidden", 256, 256, 256, 64, hidden_lr_exp=0.5) == get_tensor_rule("sp", "hidden", 256, 256, 256, 64)
+    a = parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    assert run_id(cfg) == run_id({k: v for k, v in cfg.items() if k != "hidden_lr_exp"})
+    assert run_id({**cfg, "hidden_lr_exp": 0.5}) != run_id(cfg)
+
+
+def test_auto_scale_variants():
+    rng = np.random.default_rng(0)
+    w = tf.constant(rng.normal(scale=0.05, size=(64, 32)).astype("float32"))
+    auto = WeightQuantizer("fixed", 4, "auto")
+    ref = auto(w).numpy()
+    # auto_epoch right after a refresh reproduces auto; after the weights move, its scale stays frozen
+    ep = WeightQuantizer("fixed", 4, "auto_epoch")
+    ep.refresh(w)
+    np.testing.assert_allclose(ep(w).numpy(), ref, atol=1e-7)
+    s0 = ep.epoch_scale.numpy().copy()
+    w2 = w * 3.0
+    _ = ep(w2)
+    np.testing.assert_array_equal(ep.epoch_scale.numpy(), s0)
+    codes = ep.codes(w2).numpy()
+    assert np.all(np.abs(codes) <= 7) and np.allclose(codes, np.round(codes))
+    # auto_tensor: one power-of-two scale for the whole tensor
+    t = WeightQuantizer("fixed", 4, "auto_tensor")
+    out = t(w).numpy()
+    assert t.q.scale.shape == (1, 1)
+    sc = float(np.asarray(t.q.scale).ravel()[0])
+    assert math.log2(sc) == pytest.approx(round(math.log2(sc)))
+    assert len(np.unique(np.round(out / (sc / 8), 4))) <= 15
+    # auto_float: per-channel scale, not restricted to powers of two
+    f = WeightQuantizer("fixed", 4, "auto_float")
+    f(w)
+    s = np.asarray(f.q.scale).ravel()
+    assert s.shape == (32,) and not np.allclose(np.log2(s), np.round(np.log2(s)))
+    # STE gradient passes for all variants
+    for q in (ep, t, f):
+        v = tf.Variable(w)
+        with tf.GradientTape() as tape:
+            y = tf.reduce_sum(q(v) * 2.0)
+        np.testing.assert_allclose(tape.gradient(y, v).numpy(), 2.0)
+
+
+def test_auto_epoch_trains_and_refreshes(tmp_path):
+    import json
+    from hpt.train import main
+    out = main(["--arm", "mup", "--width", "64", "--eta0", "0.01", "--precision", "fixed4",
+                "--scale-mode", "auto_epoch", "--max-steps", "1200", "--threads", "0",
+                "--out-dir", str(tmp_path), "--sweep", "e"])
+    r = json.load(open(out))
+    assert not r["diverged"] and r["history"]["val_loss"][-1] < r["init_val_loss"]

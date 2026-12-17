@@ -41,6 +41,8 @@ def quantiser_scale(layer):
     if hasattr(kq, "_beta"):                                   # BitNet
         return np.atleast_1d(float(kq._beta(layer.kernel)))
     q = getattr(kq, "q", None)                                 # hpt WeightQuantizer (QKeras inside)
+    if getattr(kq, "epoch_scale", None) is not None:           # auto_epoch: frozen scale
+        return kq.epoch_scale.numpy().astype(np.float64).ravel()
     if q is not None and getattr(kq, "scale_mode", "") != "latent":
         kq(layer.kernel)
         s = getattr(q, "scale", None)

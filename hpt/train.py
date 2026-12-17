@@ -76,6 +76,8 @@ def parse_args(argv=None):
                    help="HGQ beta_eff = beta * (d_base/width)**exp (0: raw beta, as the benchmark)")
     p.add_argument("--hgq-bw-lr-mult", type=float, default=1.0,
                    help="Adam LR multiplier of HGQ's trainable bit-width variables")
+    p.add_argument("--hidden-lr-exp", type=float, default=1.0,
+                   help="muP hidden-layer LR multiplier (d_base/fan_in)**exp (1: muP, 0.5: 1/sqrt(fan_in))")
     p.add_argument("--diag", action="store_true",
                    help="record gradient / update / scale / activation sizes at diagnostic steps "
                         "(steps 0-9, after epochs 1 and 5, last step); see hpt/diagnostics.py")
@@ -93,7 +95,8 @@ CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
                "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
                "calib_what", "calib_rule", "hidden_dims", "schedule", "task",
-               "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "diag")
+               "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "diag",
+               "hidden_lr_exp")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
@@ -101,7 +104,8 @@ HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_sca
                       "norm": "none", "weight_decay": 0.0, "no_bias": False, "calib_width": 0,
                       "calib_what": "all", "calib_rule": "mse", "hidden_dims": "",
                       "schedule": "warmup_cosine", "task": "multiclass", "hgq_beta": 3e-6,
-                      "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0, "diag": False}
+                      "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0, "diag": False,
+                      "hidden_lr_exp": 1.0}
 
 
 def run_id(cfg):
@@ -196,7 +200,8 @@ def main(argv=None):
         from .model import layer_plan
         plan = layer_plan(args.arm, args.width, args.depth, args.d_base, args.hidden_dims,
                           n_out=n_out, umup_input_lr=args.umup_input_lr,
-                          readout_zero_init=args.readout_zero_init, mup_readout=args.mup_readout)
+                          readout_zero_init=args.readout_zero_init, mup_readout=args.mup_readout,
+                          hidden_lr_exp=args.hidden_lr_exp)
         model, layer_info = build_hgq_mlp(plan, args.hgq_beta, args.hgq_beta_exp, args.width,
                                           args.d_base, args.seed, bw_lr_mult=args.hgq_bw_lr_mult)
     elif args.arch == "resmlp":
@@ -213,7 +218,7 @@ def main(argv=None):
                                       readout_zero_init=args.readout_zero_init, calib=calib,
                                       mup_readout=args.mup_readout, norm=args.norm,
                                       use_bias=not args.no_bias, hidden_dims=args.hidden_dims,
-                                      n_out=n_out)
+                                      n_out=n_out, hidden_lr_exp=args.hidden_lr_exp)
 
     steps_per_epoch = len(Xtr) // args.batch_size
     total_steps = args.max_steps or steps_per_epoch * args.epochs
@@ -320,6 +325,9 @@ def main(argv=None):
     mid_eval_steps = {round(j * steps_per_epoch / args.evals_per_epoch)
                       for j in range(1, max(1, args.evals_per_epoch))}
     for epoch in range(n_epochs):
+        if epoch > 0 and args.scale_mode == "auto_epoch":
+            from .model import refresh_epoch_scales
+            refresh_epoch_scales(model)
         perm = rng.permutation(len(Xtr))
         run_loss, n_loss = 0.0, 0
         for b in range(steps_per_epoch):
