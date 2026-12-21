@@ -132,7 +132,8 @@ def layer_plan(arm, width, depth=3, d_base=64, hidden_dims="", n_in=16, n_out=5,
 
 def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base=64, seed=0,
               n_in=16, n_out=5, umup_input_lr="const", readout_zero_init=False, calib=None,
-              mup_readout="base", norm="none", use_bias=True, hidden_dims="", hidden_lr_exp=1.0):
+              mup_readout="base", norm="none", use_bias=True, hidden_dims="", hidden_lr_exp=1.0,
+              latent_scale="init"):
     """calib: optional list (one per dense layer) of {"kernel", "bias", "acts"} from a trained FP32
     model at d_base; fixes the quantiser ranges ("range_mode calib"). None -> init-based ranges.
     hidden_dims: see layer_plan."""
@@ -141,9 +142,9 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
             arm, width, depth, d_base, hidden_dims, n_in, n_out, umup_input_lr, readout_zero_init,
             mup_readout, hidden_lr_exp)):
         lc = None if calib is None else calib[i]
-        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
+        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc, latent_scale)
         if role != "output":
-            act_qs.append(act_quantizer(precision, None if lc is None else lc.get("acts")))
+            act_qs.append(act_quantizer(precision, None if lc is None else lc.get("acts"), latent_scale))
         layers.append(ScaledQDense(fan_out, rule, kq, bq if use_bias else None, role=role,
                                    seed=seed * 1000 + i, name=f"dense_{i}_{role}", use_bias=use_bias,
                                    input_quantizer=input_quantizer(precision)))
