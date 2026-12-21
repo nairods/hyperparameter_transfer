@@ -32,7 +32,7 @@ from .hls_export import (convert, effective_layers, hgq_proxy, hls_config, keras
                          load_trained)
 
 MINBIAS_RATE_KHZ = 11245.6 * 2760 / 1e3
-HLS4ML_MAC_PER_S = 5e7
+HLS4ML_MAC_PER_S = 1.5e7   # hls4ml predict on lxbatch (measured; ~5e7 on lxplus)
 
 
 def softmax(z):
@@ -98,8 +98,8 @@ def main(argv=None):
     ap.add_argument("--weight-modes", default="fixed,float")
     ap.add_argument("--n-test", type=int, default=0, help="0: whole test set")
     ap.add_argument("--n-profile", type=int, default=20000, help="training events profiled for ranges")
-    ap.add_argument("--hgq-seconds", type=float, default=600, help="hls4ml predict budget per HGQ model")
-    ap.add_argument("--exact-seconds", type=float, default=120, help="hls4ml predict budget of the exact check")
+    ap.add_argument("--hgq-seconds", type=float, default=1200, help="hls4ml predict budget per HGQ model")
+    ap.add_argument("--exact-seconds", type=float, default=60, help="hls4ml predict budget of the exact check")
     ap.add_argument("--check-policies", default="default16,scan12",
                     help="policies whose emulation is cross-checked against hls4ml ('all' for every one)")
     ap.add_argument("--check-seconds", type=float, default=20,

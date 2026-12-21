@@ -13,7 +13,7 @@ from sweeps.make_sweep import CHUNK_BUDGET_S, FLAVOUR, PROJECT  # noqa: E402
 
 N_TEST = 166000
 N_POLICIES = 9                       # auto, standard, default16, scan12..24 (exact apart)
-HLS4ML_MAC_PER_S = 5e7
+HLS4ML_MAC_PER_S = 1.5e7   # hls4ml predict on lxbatch (measured; ~5e7 on lxplus)
 
 
 def macs(cfg):
@@ -35,12 +35,12 @@ def est_cost(cfg):
     m = macs(cfg)
     t = 90                                            # start-up, model load, Python predictions
     if cfg["precision"] == "hgq":
-        return t + 30 + min(600, N_TEST * m / HLS4ML_MAC_PER_S)
+        return t + 30 + min(1200, N_TEST * m / HLS4ML_MAC_PER_S)
     n_pol = N_POLICIES
     w = int(cfg["width"])
     if cfg["arm"] == "umup" and not cfg.get("hidden_dims") and int(round((w).bit_length() - 1)) % 2 == 0:
         n_pol *= 2                                    # sqrt(2/fan_in) not a power of two: fixed + float
-    t += 5 + min(120, min(50000, N_TEST) * m / HLS4ML_MAC_PER_S)                  # exact check
+    t += 5 + min(60, min(50000, N_TEST) * m / HLS4ML_MAC_PER_S)                   # exact check
     per = 3 + N_TEST * m / 3e9                                  # emulation (measured ~5e9 MAC/s)
     if cfg["precision"] == "fp32":
         per += min(N_TEST * m, 1e11) / 2e9
