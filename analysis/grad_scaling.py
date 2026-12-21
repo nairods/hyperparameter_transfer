@@ -144,7 +144,7 @@ def main():
     out_tag = "" if args.sweep == "grad_scaling" else f"_{args.sweep}"
     sl.to_csv(os.path.join(OUT, f"slopes{out_tag}.csv"), index=False)
     groups = {
-        "weights_vs_biases": (["kernel.grad_rms", "bias.grad_rms", "kernel.rel_upd", "bias.rel_upd"],
+        "weights_vs_biases": (["kernel.grad_rms", "bias.grad_rms", "kernel.rel_upd", "bias.upd_rms"],   # biases start at 0
                               "Gradient and relative update RMS, kernels vs biases"),
         "activations": (["layer.act_rms", "layer.grad_act_rms", "layer.grad_pre_rms"],
                         "Layer input h, dL/dh and dL/dz (RMS)"),
