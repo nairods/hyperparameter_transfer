@@ -261,7 +261,7 @@ In hls4ml, every tensor is `ap_fixed<W,I>` ($I$ integer bits including sign, $W-
   Exact accumulation needs $\log_2(1/\text{LSB})$ fractional bits. Too few bits truncate small contributions, which adds up over $n$ terms.
 - **Multipliers:** $m$ must be realised in hardware.
   - Powers of two (μP's $d_{\rm base}/D$ for power-of-two $D$, and all auto_po2 scales) fold exactly into the type (a shift).
-  - u-μP's $1/\sqrt n$ is a power of two only for $n=4^k$ (16, 64, 256, 1024). Otherwise it, and float auto scales (`auto_float`), need a constant multiply (QKeras / hls4ml insert `ApplyAlpha`) or rounding of the folded weights: an extra, parametrisation-dependent source of Python-vs-HLS mismatch.
+  - u-μP's input multiplier $1/\sqrt{16}=1/4$ and readout multiplier $1/n$ are powers of two. The hidden multiplier carries the ReLU gain, $\sqrt{2/n}$ (`get_tensor_rule`), and is a power of two only for $n = 2\cdot4^k$ (32, 128, 512, 2048); for $n = 4^k$ (64, 256, 1024) it is irrational. Those widths, and float auto scales (`auto_float`), need a constant multiply (QKeras / hls4ml insert `ApplyAlpha`) or rounding of the folded weights: an extra, parametrisation-dependent source of Python-vs-HLS mismatch (study 6 exports both, `fixed` and `float` weight modes).
 - **Inputs:** hls4ml's default `ap_fixed<16,6>` covers $\pm32$. Standardised inputs exceed this rarely, but the benchmark found BitNet pre-activations up to ~$10^5$ that needed re-sized accumulators.
 
 Study 6 (Python vs HLS) tests the resulting hypotheses:
