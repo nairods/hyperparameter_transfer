@@ -1,0 +1,45 @@
+{
+  "sweep": "wd_pilot",
+  "_comment": "Study 4 timing pilot: residual MLP, muP + depth-muP, (D, L) in {64, 512, 1024} x {2, 32}, FP32 and fixed4 latent, one LR, seed 0. Calibrates est_cost for resmlp (fitted at D=128 only) before the width x depth grid.",
+  "grid": {
+    "arm": [
+      "mup"
+    ],
+    "depth_scaling": [
+      "sqrt"
+    ],
+    "arch": [
+      "resmlp"
+    ],
+    "width": [
+      64,
+      512,
+      1024
+    ],
+    "depth": [
+      2,
+      32
+    ],
+    "precision": [
+      "fp32",
+      "fixed4"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0
+    ]
+  },
+  "eta0": {
+    "mup": {
+      "center": 0.0078125,
+      "k_min": 0,
+      "k_max": 0,
+      "step": 0.5
+    }
+  },
+  "fixed": {
+    "epochs": 15
+  }
+}
