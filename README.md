@@ -553,6 +553,47 @@ Residual MLP at width 128: `16 → D`, then L blocks `h ← h + a·W φ(h)`, the
 - **With depth-μP,** η0* is constant from 1 to 32 blocks (μP: 0.0074–0.0096 in FP32), and depth never hurts.
 - **At 4 bits,** u-μP + depth-μP is the most stable variant (penalty ≤ 0.0015 at every depth).
 
+### Side project: standard initialisations, BitNet and HGQ (`std_*`, `hgqbit_*`)
+Analysis: `python -m analysis.std_hgqbit <sweep>`. Penalty = loss at width D with the LR tuned at D=64, minus the best loss at D (3 seeds unless noted).
+
+**Standard initialisations** (no width-dependent rules: Keras' LeCun-uniform / Glorot-uniform, PyTorch's default `nn.Linear` init with a uniform bias). These are "SP" in the μP sense: the init std follows 1/√fan_in, but nothing else depends on width.
+- **This repo's protocol** (`std_fp32`, 3×D MLP, 20 epochs, warmup + cosine):
+
+  | | Glorot | PyTorch | LeCun | SP | μP | u-μP |
+  |---|---|---|---|---|---|---|
+  | slope of log2 η* vs log2 D | −0.76 | −0.64 | −0.53 | −0.41 | −0.06 | −0.01 |
+  | penalty at D=2048 | 0.0059 | 0.0040 | 0.0015 | 0.0011 | 0.000 | 0.0004 |
+
+  ![](plots/std_fp32/eta_star_vs_width_fp32_std_vs_sp_mup_umup.png)
+- **The benchmark's own protocol** (`std_benchproto`: 64-32-32 tapered net scaled so the first layer is D, constant LR, 20 epochs, q/g vs W/Z/t): η* also falls with width (slopes −0.55 / −0.72 / −0.58 in FP32 for LeCun / PyTorch / SP; −0.44 / −0.56 / −0.49 at 7 fractional bits). At D=64, η* ≈ 3–6·10⁻³. The benchmark's fixed 10⁻³ costs 0.0006–0.0009 AUC there, and the penalty grows to about 0.0015–0.0018 in loss at D=1024.
+- **Takeaway:** standard inits are not width-transferable. The optimal LR roughly halves per 2–4× width, which costs little at moderate widths and grows with width. μP / u-μP remove the drift.
+
+**BitNet** (`hgqbit_bitnet`, TF port of the benchmark's `BitLinear` / `BitLinear158b`, Q1.7 β, 8-bit absmax inputs; widths 32–1024, 25 LRs, all optima inside the grid):
+
+| penalty of η*(64), max over D | std PyTorch | SP | μP | u-μP |
+|---|---|---|---|---|
+| binary | 0.011 | 0.021 | **0.051** | 0.016 |
+| ternary (1.58 bit) | 0.010 | 0.003 | 0.017 | 0.008 |
+| slope of log2 η*, binary / ternary | −0.09 / −0.37 | +0.20 / −0.26 | **+0.95 / +0.78** | +0.15 / +0.43 |
+
+- **μP's η* rises almost ∝ D** with BitNet: at D=32 it is 30× below the FP32 optimum, and at D=1024 it is close to it. This is the auto-scale drift seen with QKeras `auto_po2` scales, only stronger. The absmean β follows |W| ∝ 1/√D, so μP's 1/D hidden-layer Adam step flips fewer signs at large width. Testing a √(d_base/D) hidden LR for this is the next study (`--hidden-lr-exp`).
+- SP and the PyTorch init transfer better here than μP, and u-μP is worse in absolute loss (0.719 vs 0.644 at D=1024, binary).
+
+![](plots/hgqbit_bitnet/eta_star_vs_width_bitnet_bin.png)
+
+**HGQ** (`hgqbit_hgq`, legacy HGQ 0.2.6 `HDense` with learned per-weight bit-widths and a BOPs penalty β·BOPs):
+
+| penalty of η*(64), max over D | SP | μP | Glorot | u-μP | BOPs at D=32 → 1024 (μP) |
+|---|---|---|---|---|---|
+| β = 3·10⁻⁵ (seed 0) | 0.13 | 0.070 | 0.127 | 0.75 | collapses at D ≥ 512 |
+| β = 3·10⁻⁶ (seed 0) | 0.006 | 0.012 | 0.109 | 0.033 | 10k → 5.8k |
+| β = 3·10⁻⁷ | 0.004 | 0.007 | 0.002 | 0.014 | 28k → 22k |
+| β·(64/D)², β₆₄ = 3·10⁻⁶ | **0.001** | 0.007 | 0.009 (D=32 only) | 0.010 | 3.2k → 72k |
+
+- **A fixed β means a fixed hardware budget.** The penalty is per BOP, so at constant β the trained BOPs stay roughly constant as D grows (about 6k at β=3·10⁻⁶). The mean kernel bit-width falls ∝ 1/D (0.75 → 0.01), and the loss stops improving with width. At β=3·10⁻⁵, large widths collapse to the pruned state, and the LR optimum moves to the edge of the grid.
+- **β·(64/D)²** (BOPs of a D×D layer grow ∝ D²) keeps the per-weight trade-off constant: bit-widths stay at 0.1–0.4, the loss improves with width (0.676 → 0.639), and the LR transfers within 0.001 (SP) to 0.01 (u-μP).
+- So the LR transfers for every parametrisation once β is scaled. **β itself transfers only in the (64/D)² form.** Which form is right depends on whether you compare models at a fixed or a growing hardware budget.
+
 ---
 
 ## Baseline: published performance on this dataset
@@ -592,6 +633,8 @@ hpt/            core package
   data.py          download/split/standardise OpenML 42468
   parametrization.py  per-layer init / multiplier / LR rules (SP, SP-√D, μP, u-μP)
   quant.py         QKeras quantisers (frozen-grid / auto scale), transition-rate codes
+  bitnet.py        BitNet weight / input quantisers (TF port of the benchmark's BitLinear)
+  hgq_layers.py    HGQ 0.2.6 HDense with parametrisation multipliers, BOPs-penalised MLP
   layers.py        ScaledQDense layer
   model.py         MLP builder
   train.py         one training run -> JSON (CLI)
@@ -601,7 +644,7 @@ sweeps/         make_sweep.py (LR grids), make_transfer_eval.py (performance run
 configs/        sweep definitions (JSON)
 condor/         HTCondor launcher (run.sh), submit.sh, sweep.sub, site.env.example
 analysis/       analyze.py, phase2_summary.py, precision.py, transfer_eval.py, finite_width.py,
-                umup_fanout.py, depth.py, style.py
+                umup_fanout.py, depth.py, std_hgqbit.py, style.py
 results/        per-sweep summary CSVs (raw per-run JSONs are not tracked)
 plots/          all figures
 tests/          pytest unit tests
