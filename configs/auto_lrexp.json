@@ -1,0 +1,119 @@
+{
+  "sweep": "auto_lrexp",
+  "_comment": "Study 1a: muP with hidden-layer LR multiplier (d_base/fan_in)^gamma, gamma in {0.5, 0.75}, for weight quantisers whose scale follows |W| (QKeras auto_po2, BitNet absmean). gamma=1 (muP) is in v2_phase2_fixed / hgqbit_bitnet. Centres near the muP eta* at D=64-1024.",
+  "grid": {
+    "arm": [
+      "mup"
+    ],
+    "width": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "precision": [
+      "fixed4",
+      "fixed8"
+    ],
+    "scale_mode": [
+      "auto"
+    ],
+    "seed": [
+      0,
+      1
+    ],
+    "hidden_lr_exp": [
+      0.5,
+      0.75
+    ]
+  },
+  "eta0": {
+    "mup": {
+      "center": 0.0078125,
+      "k_min": -10,
+      "k_max": 10,
+      "step": 0.5
+    }
+  },
+  "fixed": {
+    "epochs": 15
+  },
+  "extra_grids": [
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "bitnet_bin"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ],
+        "hidden_lr_exp": [
+          0.5,
+          0.75
+        ]
+      },
+      "eta0": {
+        "mup": {
+          "center": 0.001,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "bitnet_tern"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ],
+        "hidden_lr_exp": [
+          0.5,
+          0.75
+        ]
+      },
+      "eta0": {
+        "mup": {
+          "center": 0.002,
+          "k_min": -10,
+          "k_max": 10,
+          "step": 0.5
+        }
+      }
+    }
+  ]
+}

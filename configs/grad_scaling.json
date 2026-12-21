@@ -1,0 +1,327 @@
+{
+  "sweep": "grad_scaling",
+  "_comment": "Study 3: gradient / update / quantiser-scale / activation sizes vs width (--diag). Each arm at a fixed eta0 = its eta*(D=64) from v2_phase1_fp32, std_fp32, v2_phase2_fixed, hgqbit_bitnet, hgqbit_hgq (beta*(64/D)^2); 2 seeds.",
+  "grid": {
+    "arm": [
+      "std_torch",
+      "sp",
+      "mup",
+      "umup"
+    ],
+    "width": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048
+    ],
+    "precision": [
+      "fp32"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0,
+      1
+    ]
+  },
+  "eta0": {
+    "std_torch": {
+      "center": 0.007943,
+      "k_min": 0,
+      "k_max": 0,
+      "step": 0.5
+    },
+    "sp": {
+      "center": 0.0082627,
+      "k_min": 0,
+      "k_max": 0,
+      "step": 0.5
+    },
+    "mup": {
+      "center": 0.0083161,
+      "k_min": 0,
+      "k_max": 0,
+      "step": 0.5
+    },
+    "umup": {
+      "center": 0.2145914,
+      "k_min": 0,
+      "k_max": 0,
+      "step": 0.5
+    }
+  },
+  "fixed": {
+    "epochs": 15,
+    "diag": true
+  },
+  "extra_grids": [
+    {
+      "grid": {
+        "arm": [
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048
+        ],
+        "precision": [
+          "fixed4"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ]
+      },
+      "eta0": {
+        "sp": {
+          "center": 0.0082194,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0082194,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.1116296,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024,
+          2048
+        ],
+        "precision": [
+          "fixed4"
+        ],
+        "scale_mode": [
+          "auto"
+        ],
+        "seed": [
+          0,
+          1
+        ]
+      },
+      "eta0": {
+        "sp": {
+          "center": 0.0051249,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0051249,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.0376241,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "std_torch",
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "bitnet_bin"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ]
+      },
+      "eta0": {
+        "std_torch": {
+          "center": 0.000601,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "sp": {
+          "center": 0.0003779,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0003813,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.5047167,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "std_torch",
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "bitnet_tern"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ]
+      },
+      "eta0": {
+        "std_torch": {
+          "center": 0.0022758,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "sp": {
+          "center": 0.0013059,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0013059,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.227716,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        }
+      }
+    },
+    {
+      "grid": {
+        "arm": [
+          "std_glorot",
+          "sp",
+          "mup",
+          "umup"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "precision": [
+          "hgq"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0,
+          1
+        ],
+        "hgq_beta": [
+          3e-06
+        ],
+        "hgq_beta_exp": [
+          2.0
+        ]
+      },
+      "eta0": {
+        "std_glorot": {
+          "center": 0.0046823,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "sp": {
+          "center": 0.0040368,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0040368,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        },
+        "umup": {
+          "center": 0.176777,
+          "k_min": 0,
+          "k_max": 0,
+          "step": 0.5
+        }
+      }
+    }
+  ]
+}
