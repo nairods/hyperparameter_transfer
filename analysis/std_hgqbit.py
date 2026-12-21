@@ -22,7 +22,7 @@ import pandas as pd
 from .analyze import (CFG_COLS, PROJECT_DIR, arm_label, optimum_table, plot_curves, plot_optimum,
                       transfer_degradation)
 
-EXTRA_CFG = ["hidden_dims", "task", "schedule", "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult"]
+EXTRA_CFG = ["hidden_dims", "task", "schedule", "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "hidden_lr_exp"]
 SIDE_CACHE_VERSION = "side1"
 FP32_REFS = {"sp": "v2_phase1_fp32", "mup": "v2_phase1_fp32", "umup": "v2_phase1_fp32",
              "std_torch": "std_fp32", "std_glorot": "std_fp32", "std_lecun": "std_fp32"}
@@ -45,7 +45,7 @@ def load(sweep, root=PROJECT_DIR):
         row = {k: c.get(k) for k in CFG_COLS + EXTRA_CFG}
         row["arm"] = arm_label(c)
         for k, v in (("hidden_dims", ""), ("task", "multiclass"), ("schedule", "warmup_cosine"),
-                     ("hgq_beta", 3e-6), ("hgq_beta_exp", 0.0), ("tag", "")):
+                     ("hgq_beta", 3e-6), ("hgq_beta_exp", 0.0), ("hidden_lr_exp", 1.0), ("tag", "")):
             row[k] = row.get(k) if row.get(k) is not None else v
         row.update({k: r.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
                                           "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
