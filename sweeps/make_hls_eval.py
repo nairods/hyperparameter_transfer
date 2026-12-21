@@ -30,7 +30,8 @@ def macs(cfg):
 
 def est_cost(cfg):
     """seconds of one hls_eval (calibrated on lxplus: hls4ml predict ~5e7 MAC/s, compile ~5 s,
-    emulator fast path ~3e9 MAC/s, slow path (FP32 under narrow policies) ~2e9 products/s)."""
+    emulator ~3e9 MAC/s (conservative), slow path (FP32 under narrow policies) ~2e9 products/s;
+    hls4ml cross-check of default16 and scan12 only)."""
     m = macs(cfg)
     t = 90                                            # start-up, model load, Python predictions
     if cfg["precision"] == "hgq":
@@ -40,10 +41,11 @@ def est_cost(cfg):
     if cfg["arm"] == "umup" and not cfg.get("hidden_dims") and int(round((w).bit_length() - 1)) % 2 == 0:
         n_pol *= 2                                    # sqrt(2/fan_in) not a power of two: fixed + float
     t += 5 + min(120, min(50000, N_TEST) * m / HLS4ML_MAC_PER_S)                  # exact check
-    per = 6 + min(20, 20000 * m / HLS4ML_MAC_PER_S) + N_TEST * m / 3e9
+    per = 3 + N_TEST * m / 3e9                                  # emulation (measured ~5e9 MAC/s)
     if cfg["precision"] == "fp32":
         per += min(N_TEST * m, 1e11) / 2e9
-    return t + n_pol * per
+    check = 2 * (n_pol // N_POLICIES) * (6 + min(20, 20000 * m / HLS4ML_MAC_PER_S))  # default16, scan12
+    return t + n_pol * per + check
 
 
 def main(sweeps):

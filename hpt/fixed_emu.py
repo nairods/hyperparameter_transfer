@@ -121,14 +121,18 @@ class FixedType:
         return (1 << (self.w - 1)) - 1 if self.signed else (1 << self.w) - 1
 
     def overflow(self, k):
+        if k.size == 0 or (k.min() >= self.lo and k.max() <= self.hi):
+            return k                             # nothing out of range (the usual case)
         if self.o.startswith("SAT"):
             lo = self.lo + 1 if (self.o == "SAT_SYM" and self.signed) else self.lo
             if self.o == "SAT_ZERO":
                 return np.where((k < self.lo) | (k > self.hi), 0, k)
             return np.clip(k, lo, self.hi)
-        m = 1 << self.w                          # WRAP: two's complement modular
-        k = np.mod(k, m)
-        return np.where(k > self.hi, k - m, k) if self.signed else k
+        mask = (1 << self.w) - 1                 # WRAP: two's complement, via a bit mask
+        if not self.signed:
+            return k & mask
+        h = 1 << (self.w - 1)
+        return ((k + h) & mask) - h
 
 
 def _round_shift(k, s, mode):
@@ -137,7 +141,7 @@ def _round_shift(k, s, mode):
         return k >> s                            # floor
     d = 1 << s
     fl = k >> s
-    rem = k - (fl << s)                          # in [0, d)
+    rem = k & (d - 1)                            # in [0, d)
     half = d >> 1
     if mode == "TRN_ZERO":
         return np.where((k < 0) & (rem != 0), fl + 1, fl)
@@ -229,33 +233,62 @@ def truncating_products(hm):
     return n
 
 
-def emulate(hm, X, stats=None):
-    """Outputs of the converted hls4ml model `hm` (Dense / Activation chain) on X, as float64.
-    stats: optional dict, filled with the out-of-range fraction of every accumulator / result."""
-    x = None
-    f = 0
+def _plan(hm):
+    """per-layer operations with the weights already converted to integers"""
+    ops = []
     for layer in hm.get_layers():
         cls = layer.class_name
         out_t = FixedType(layer.get_output_variable().type.precision)
         if cls in ("Input", "InputLayer"):
-            x = from_float(X, out_t)
-            if stats is not None:
-                stats["input"] = float(np.mean((np.floor(np.asarray(X, np.float64) * 2.0 ** out_t.f) < out_t.lo) |
-                                               (np.floor(np.asarray(X, np.float64) * 2.0 ** out_t.f) > out_t.hi)))
-            f = out_t.f
+            ops.append(("input", layer.name, out_t))
         elif cls == "Dense":
             wt, bt, at = _layer_types(layer)
             wk = weight_values(layer.weights["weight"], wt)
-            bk = weight_values(layer.weights["bias"], bt)
-            x, f = _dense(x, f, wk.reshape(x.shape[1], -1), wt.f, bk.ravel(), bt.f, at, out_t,
-                          stats=stats, name=layer.name)
+            bk = weight_values(layer.weights["bias"], bt).ravel()
+            ops.append(("dense", layer.name, out_t, wk.reshape(-1, bk.size), wt.f, bk, bt.f, at))
         elif cls in ("Activation", "ReLU"):
             act = layer.get_attr("activation", "linear").lower()
-            if act == "relu":
-                x = np.maximum(x, 0)
-            elif act != "linear":
+            if act not in ("relu", "linear"):
                 raise NotImplementedError(act)
-            x, f = requant(x, f, out_t, stats, layer.name), out_t.f
+            ops.append(("act", layer.name, out_t, act))
         else:
             raise NotImplementedError(f"layer class {cls}")
+    return ops
+
+
+def _run(ops, X, stats):
+    x, f = None, 0
+    for op in ops:
+        kind, name, out_t = op[:3]
+        if kind == "input":
+            x = from_float(X, out_t)
+            if stats is not None:
+                fl = np.floor(np.asarray(X, np.float64) * 2.0 ** out_t.f)
+                stats["input"] = float(np.mean((fl < out_t.lo) | (fl > out_t.hi)))
+            f = out_t.f
+        elif kind == "dense":
+            _, _, _, wk, fw, bk, fb, at = op
+            x, f = _dense(x, f, wk, fw, bk, fb, at, out_t, stats=stats, name=name)
+        else:
+            if op[3] == "relu":
+                x = np.maximum(x, 0)
+            x, f = requant(x, f, out_t, stats, name), out_t.f
     return x.astype(np.float64) * 2.0 ** -f
+
+
+def emulate(hm, X, stats=None, chunk=16384):
+    """Outputs of the converted hls4ml model `hm` (Dense / Activation chain) on X, as float64.
+    stats: optional dict, filled with the out-of-range fraction of every accumulator / result.
+    Events are processed in chunks (memory)."""
+    ops = _plan(hm)
+    outs, acc = [], {}
+    for a in range(0, len(X), chunk):
+        st = {} if stats is not None else None
+        xs = X[a:a + chunk]
+        outs.append(_run(ops, xs, st))
+        if st is not None:
+            for k, v in st.items():
+                acc[k] = acc.get(k, 0.0) + v * len(xs)
+    if stats is not None:
+        stats.update({k: v / max(len(X), 1) for k, v in acc.items()})
+    return np.concatenate(outs) if outs else np.zeros((0, 1))

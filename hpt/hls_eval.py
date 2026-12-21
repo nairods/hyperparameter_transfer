@@ -100,6 +100,8 @@ def main(argv=None):
     ap.add_argument("--n-profile", type=int, default=20000, help="training events profiled for ranges")
     ap.add_argument("--hgq-seconds", type=float, default=600, help="hls4ml predict budget per HGQ model")
     ap.add_argument("--exact-seconds", type=float, default=120, help="hls4ml predict budget of the exact check")
+    ap.add_argument("--check-policies", default="default16,scan12",
+                    help="policies whose emulation is cross-checked against hls4ml ('all' for every one)")
     ap.add_argument("--check-seconds", type=float, default=20,
                     help="hls4ml predict budget per policy for the emulator cross-check")
     ap.add_argument("--emu-budget", type=float, default=1e11, help="slow-path products per policy")
@@ -192,12 +194,14 @@ def main(argv=None):
                         n = len(X) if slow == 0 else int(np.clip(a.emu_budget / slow, 2000, len(X)))
                         stats = {}
                         hw = emulate(hm, X[:n], stats)
-                        hm.compile()
-                        hc = np.asarray(hm.predict(X[:n_chk]), np.float64).reshape(hw[:n_chk].shape)
-                        diff = float(np.abs(hw[:n_chk] - hc).max())
                         ev = {"policy": policy, "weight_mode": wm, **notes, **compare(sw[:n], hw, y[:n], binary),
-                              "overflow": stats, "emu_vs_hls4ml_max_abs": diff,
-                              "emu_vs_hls4ml_rel": diff / max(float(np.abs(hc).max()), 1e-9), "n_check": n_chk}
+                              "overflow": stats}
+                        if a.check_policies == "all" or policy in a.check_policies.split(","):
+                            hm.compile()
+                            hc = np.asarray(hm.predict(X[:n_chk]), np.float64).reshape(hw[:n_chk].shape)
+                            diff = float(np.abs(hw[:n_chk] - hc).max())
+                            ev.update({"emu_vs_hls4ml_max_abs": diff, "n_check": n_chk,
+                                       "emu_vs_hls4ml_rel": diff / max(float(np.abs(hc).max()), 1e-9)})
                         if twin_is_float_model:
                             ev["twin_rmse"] = float(np.sqrt(np.mean((hw - twin[:n].reshape(hw.shape)) ** 2)))
                     ev["types"] = {k: v["Precision"] for k, v in cfg["LayerName"].items()}
