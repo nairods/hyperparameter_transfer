@@ -222,6 +222,8 @@ Best val loss at D=2048 (frozen / re-picked MSE / re-picked no-overflow / auto):
 
 ---
 
+The maths behind every parametrisation and quantisation strategy used here (with predicted vs measured η* slopes) is in [`docs/derivations.md`](docs/derivations.md).
+
 ## Setup
 
 ```bash

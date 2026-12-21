@@ -418,3 +418,13 @@ def test_auto_epoch_trains_and_refreshes(tmp_path):
                 "--out-dir", str(tmp_path), "--sweep", "e"])
     r = json.load(open(out))
     assert not r["diverged"] and r["history"]["val_loss"][-1] < r["init_val_loss"]
+
+
+# ---- docs/derivations.md: rule table generated from the code ----
+
+def test_derivations_rules_table_matches_code():
+    import os, subprocess, sys
+    r = subprocess.run([sys.executable, "-m", "analysis.rules_table", "--check"],
+                       cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
