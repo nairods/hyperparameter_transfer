@@ -28,9 +28,8 @@ def est_cost(width, epochs, precision="fp32", arch="mlp", depth=3):
     Calibrated on phase1/phase2 (fp32 D=2048 ~3400 s; quantised D=1024 ~1050 s, D=64 ~65 s) and on
     resmlp timings at D=128 (L=32: fp32 ~0.15 s/step, fixed4 ~0.4 s/step, overhead dominated)."""
     q = precision != "fp32"
-    if arch == "resmlp":
-        c = (250 + 105 * depth) if q else (170 + 35 * depth)
-        c += 0.0004 * width ** 2 * depth * (1.35 if q else 1.0)
+    if arch == "resmlp":     # calibrated on wd_pilot (D 64..1024 x L 2..32, lxbatch)
+        c = 20 + (13 * depth + 5.5e-4 * width ** 2 * depth if q else 6 * depth + 4.3e-4 * width ** 2 * depth)
     elif q:
         c = 60 + 0.0009 * width ** 2
     else:

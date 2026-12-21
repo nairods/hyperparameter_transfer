@@ -1,0 +1,114 @@
+{
+  "sweep": "wd_grid",
+  "_comment": "Study 4: joint width x depth. Residual MLP, D 32..1024 x L 1..32 blocks; SP and muP (no depth scaling) and muP + depth-muP (branch multiplier / block LR sqrt(L_base/L), L_base 2); FP32 and fixed4 latent; eta0 = 2^-7 * 2^(k/2), k = -6..4; seed 0. Question: does eta* tuned at (D=64, L=2) transfer to (D=1024, L=32)?",
+  "grid": {
+    "arm": [
+      "sp",
+      "mup"
+    ],
+    "depth_scaling": [
+      "none"
+    ],
+    "arch": [
+      "resmlp"
+    ],
+    "width": [
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024
+    ],
+    "depth": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "precision": [
+      "fp32",
+      "fixed4"
+    ],
+    "scale_mode": [
+      "latent"
+    ],
+    "seed": [
+      0
+    ]
+  },
+  "eta0": {
+    "sp": {
+      "center": 0.0078125,
+      "k_min": -6,
+      "k_max": 4,
+      "step": 0.5
+    },
+    "mup": {
+      "center": 0.0078125,
+      "k_min": -6,
+      "k_max": 4,
+      "step": 0.5
+    }
+  },
+  "fixed": {
+    "epochs": 15
+  },
+  "extra_grids": [
+    {
+      "grid": {
+        "arm": [
+          "mup"
+        ],
+        "depth_scaling": [
+          "sqrt"
+        ],
+        "arch": [
+          "resmlp"
+        ],
+        "width": [
+          32,
+          64,
+          128,
+          256,
+          512,
+          1024
+        ],
+        "depth": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32
+        ],
+        "precision": [
+          "fp32",
+          "fixed4"
+        ],
+        "scale_mode": [
+          "latent"
+        ],
+        "seed": [
+          0
+        ]
+      },
+      "eta0": {
+        "sp": {
+          "center": 0.0078125,
+          "k_min": -6,
+          "k_max": 4,
+          "step": 0.5
+        },
+        "mup": {
+          "center": 0.0078125,
+          "k_min": -6,
+          "k_max": 4,
+          "step": 0.5
+        }
+      }
+    }
+  ]
+}
