@@ -594,6 +594,66 @@ Analysis: `python -m analysis.std_hgqbit <sweep>`. Penalty = loss at width D wit
 - **β·(64/D)²** (BOPs of a D×D layer grow ∝ D²) keeps the per-weight trade-off constant: bit-widths stay at 0.1–0.4, the loss improves with width (0.676 → 0.639), and the LR transfers within 0.001 (SP) to 0.01 (u-μP).
 - So the LR transfers for every parametrisation once β is scaled. **β itself transfers only in the (64/D)² form.** Which form is right depends on whether you compare models at a fixed or a growing hardware budget.
 
+### Fair comparison at a fixed budget (`analysis/fair_compare.py`)
+Does a well-scaled parametrisation buy anything once tuning, hardware or training compute is held fixed? This reanalyses the existing sweeps (FP32, fixed8/4, ternary/binary, BitNet, HGQ; ~28k runs) with no new runs. Each LR is chosen on seed 0 and scored on the mean of the other seeds.
+
+**A. Tuning budget.** Random LR search with k trials:
+- either at the target width ("tune@D");
+- or at D=64, transferring the choice and then training once at the target width ("tune@64").
+
+Cost is measured in target-width runs. Each run costs the median wall time of its (precision, width) cell, so node noise cancels out.
+
+Results at D=1024, best held-out val loss:
+
+| precision | budget | Glorot | PyTorch | SP | μP | u-μP |
+|---|---|---|---|---|---|---|
+| FP32 | 2 runs / 32 runs | **0.6256** / 0.6256 | 0.6265 / 0.6265 | 0.6280 / 0.6279 | 0.6261 / 0.6261 | 0.6288 / 0.6288 |
+| fixed8, frozen grid | 2 / 32 | | | 0.6282 / 0.6282 | **0.6267** / 0.6267 | 0.6363 / 0.6360 |
+| fixed4, frozen grid | 2 / 32 | | | 0.6383 / 0.6383 | **0.6324** / 0.6324 | 0.6392 / 0.6387 |
+| fixed4, auto scale | 2 / 32 | | | 0.6368 / 0.6368 | **0.6332** / 0.6325 | 0.6367 / 0.6343 |
+| ternary, frozen grid | 2 / 32 | | | 0.6313 / 0.6298 | **0.6284** / 0.6281 | 0.6375 / 0.6375 |
+| binary, frozen grid | 2 / 32 | | | 0.6360 / 0.6334 | **0.6300** / 0.6298 | 0.6410 / 0.6377 |
+| BitNet binary | 2 / 32 | | **0.6514** / 0.6448 | 0.6521 / 0.6444 | 0.6804 / 0.6605 | 0.7234 / 0.7234 |
+| BitNet ternary | 2 / 32 | | 0.6404 / 0.6404 | **0.6378** / 0.6378 | 0.6541 / 0.6467 | 0.7057 / 0.7020 |
+| HGQ, β·(64/D)² | 2 / 32 | **0.6395** / 0.6393 | | **0.6395** / 0.6380 | 0.6420 / 0.6399 | 0.6534 / 0.6420 |
+
+- With 2 runs of compute (tune at D=64 for free, then one D=1024 run), **μP is best or within 0.0005 for every QKeras precision.** It wins by 0.0015 (fixed8) to 0.006 (fixed4 frozen grid, binary) over SP, and it reaches its fully tuned loss at that budget.
+- **With a 32-run budget** (the whole LR grid at D=1024), μP's lead over SP largely remains at 4 bits and below. So there the gain is a better model, not only cheaper tuning.
+- **FP32:** all inits end within 0.003. Glorot with Adam's default η=10⁻³ is the best single run, because the standard init's η* happens to fall to ~10⁻³ at D≈1024 (slope −0.76).
+- **BitNet:** μP loses because its η* rises ∝ D (see the side-project section). u-μP is the worst arm in every quantised setting.
+
+![](plots/fair_compare/tuning_budget_D1024.png)
+
+**B. Hardware budget.** Analytic BOPs = Σ fan_in·fan_out·b_w·b_a, with 16-bit inputs for fixed-point / ternary / binary nets, 8-bit inputs for BitNet, and HGQ's measured BOPs. The Pareto front is taken over all precisions and widths:
+
+| best val loss within | SP | μP | u-μP | Glorot | PyTorch |
+|---|---|---|---|---|---|
+| 10⁵ BOPs (LR transferred from D=64) | 0.6390 | 0.6394 | 0.6476 | 0.6443 | 0.771 |
+| 10⁶ | 0.6335 | 0.6335 | 0.6374 | 0.6393 | 0.679 |
+| 10⁷ | 0.6300 | **0.6284** | 0.6318 | 0.6322 | 0.6325 |
+| 10⁹ | 0.6289 | **0.6261** | 0.6291 | 0.6298 | 0.6290 |
+
+- Below about 10⁶ BOPs (small, very-low-precision or HGQ models), SP and μP are equal.
+- Above that, μP leads by 0.0016–0.003, and more clearly so when the LR is transferred instead of retuned.
+- Glorot and PyTorch only have FP32 plus HGQ / BitNet models, so their fronts are not like-for-like with the other three arms.
+
+![](plots/fair_compare/bops_pareto.png)
+
+**C. Training compute.** Plotted: val loss vs training FLOPs (6 × params × samples), over all widths and epochs.
+- In FP32, every arm reaches "best tuned loss + 0.01" at the same ~4·10¹¹ FLOPs.
+- With the LR transferred from D=64:
+  - fixed4 frozen grid: μP 6·10¹², u-μP 3·10¹³, SP never.
+  - BitNet binary: SP 3·10¹³, μP never.
+- Caveat: intermediate epochs of a 15-epoch cosine schedule overstate what a shorter schedule would reach.
+
+![](plots/fair_compare/compute_envelope.png)
+
+**Answer to "does a well-scaled parametrisation buy you something?"**
+- In FP32, hardly: 0.001–0.002, and a good default LR does as well.
+- For QKeras quantisation (≤ 8 bits), yes: 0.002–0.006 at 2–32 runs of tuning budget and at hardware budgets above ~10⁶ BOPs, from a single D=64 sweep.
+- For BitNet, no: plain SP / PyTorch init is better until the auto-scale LR rule (`auto_lrexp`) fixes μP.
+- hls4ml resource / latency estimates for selected Pareto points are a separate stage, not run yet.
+
 ---
 
 ## Baseline: published performance on this dataset
@@ -644,7 +704,7 @@ sweeps/         make_sweep.py (LR grids), make_transfer_eval.py (performance run
 configs/        sweep definitions (JSON)
 condor/         HTCondor launcher (run.sh), submit.sh, sweep.sub, site.env.example
 analysis/       analyze.py, phase2_summary.py, precision.py, transfer_eval.py, finite_width.py,
-                umup_fanout.py, depth.py, std_hgqbit.py, style.py
+                umup_fanout.py, depth.py, std_hgqbit.py, fair_compare.py, style.py
 results/        per-sweep summary CSVs (raw per-run JSONs are not tracked)
 plots/          all figures
 tests/          pytest unit tests
