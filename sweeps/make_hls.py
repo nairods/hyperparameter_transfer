@@ -145,7 +145,14 @@ def bench_lr_runs():
 
 
 def bench_runs():
-    d = pd.read_csv(os.path.join(PROJECT, "results", "hls_bench_lr.csv"), low_memory=False)
+    import glob
+    import json
+    recs = []
+    for f in glob.glob(os.path.join(PROJECT, "results", "hls_bench_lr", "*.json")):
+        r = json.load(open(f))
+        recs.append({**r["config"], "final_val_loss": r.get("final_val_loss"), "diverged": r.get("diverged")})
+    d = pd.DataFrame(recs)
+    d = d[d.get("latent_scale", pd.Series("init", index=d.index)).fillna("init") == "init"]
     d = d[d.arm.isin(["sp", "mup", "umup"]) & (d.width == 64)]
     star = eta_star(d, ["arm", "precision"])
     runs = []
