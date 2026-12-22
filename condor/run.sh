@@ -1,5 +1,6 @@
 #!/bin/bash
-# HTCondor wrapper: run one training configuration (arguments are passed to hpt.train).
+# HTCondor wrapper: run one training configuration (arguments are passed to hpt.train; a line
+# starting with "--module hpt.hls_eval" runs that module instead).
 # The conda env (conda-pack tarball) and the dataset are copied to local scratch with xrdcp
 # instead of read through the EOS fuse mount: ~100 jobs importing TF from EOS at once gives EIO.
 # site settings (HPT_PROJECT, HPT_XRD_BASE, HPT_ENV_TARBALL): condor/site.env, copied next to this
@@ -28,8 +29,10 @@ echo "env ready $(date)"
 
 cd "$PROJECT" || exit 1
 run_one() {
+  local mod=hpt.train
+  if [ "$1" = "--module" ]; then mod=$2; shift 2; fi
   for attempt in 1 2 3; do
-    python -m hpt.train "$@" --data "$SCR/jets_hlf.npz" && return 0
+    python -m "$mod" "$@" --data "$SCR/jets_hlf.npz" && return 0
     echo "attempt $attempt failed for: $*" >&2
     sleep $((30 + RANDOM % 60))
   done

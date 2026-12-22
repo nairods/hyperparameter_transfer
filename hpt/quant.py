@@ -166,10 +166,12 @@ class WeightQuantizer:
 class ActQuantizer:
     """Quantised ReLU with a fixed power-of-two range (activations are O(1) in every arm)."""
 
-    def __init__(self, bits, sigma_pre=1.0, samples=None):
+    def __init__(self, bits, sigma_pre=1.0, samples=None, s=None):
         self.bits = bits
         self.q = make_unit_quantizer("relu", bits)
-        if samples is not None:
+        if s is not None:
+            self.s = float(s)
+        elif samples is not None:
             self.s = optimal_po2_scale_samples("relu", bits, samples, relu=True)
         else:
             self.s = optimal_po2_scale("relu", bits, float(sigma_pre), relu=True)
@@ -181,7 +183,7 @@ class ActQuantizer:
         return {"bits": self.bits, "s": self.s}
 
 
-def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None, rule=None):
+def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None, latent_scale="init", rule=None):
     """(kernel_quantizer, bias_quantizer) for one layer; None means full precision.
 
     calib: optional dict with the trained base-width FP32 layer ("kernel", "bias" arrays). If given,
@@ -192,6 +194,15 @@ def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None, rule=No
         return None, None
     if is_bitnet(precision):   # BitNet (absmean weights, Q1.7 beta and bias), all roles
         return bitnet_layer_quantizers(precision, rule)   # rule: only for *_frozen
+    if latent_scale == "unit" and scale_mode == "latent":
+        # standard QKeras workflow: quantized_bits(b, 0, alpha=1) / ternary(1) / binary(1) for kernel
+        # and bias, i.e. unit range [-1, 1), no width- or init-dependent scale
+        if precision in ("ternary", "binary"):
+            kq = (WeightQuantizer(precision, None, "latent", s=1.0) if role == "hidden"
+                  else WeightQuantizer("fixed", EXTREME_EDGE_BITS, "latent", s=1.0))
+            return kq, WeightQuantizer("fixed", MIN_BIAS_BITS, "latent", s=1.0)
+        b = _bits(precision)
+        return WeightQuantizer("fixed", b, "latent", s=1.0), WeightQuantizer("fixed", b, "latent", s=1.0)
     wsamp = None if calib is None else calib["kernel"]
     if calib is not None and calib.get("rule") == "max" and precision not in ("ternary", "binary"):
         # no-overflow rule: smallest power of two covering the largest trained weight
@@ -218,12 +229,13 @@ def _bias_quantizer(bias_bits, calib):
     return WeightQuantizer("fixed", bias_bits, "latent", s=cover_po2(np.abs(calib["bias"]).max()))
 
 
-def act_quantizer(precision, calib_acts=None):
-    """calib_acts: optional post-ReLU activation samples of this layer from the calibration model."""
+def act_quantizer(precision, calib_acts=None, latent_scale="init"):
+    """calib_acts: optional post-ReLU activation samples of this layer from the calibration model.
+    latent_scale "unit": QKeras quantized_relu(b, 0), range [0, 1) (standard QKeras workflow)."""
     if precision == "fp32" or is_bitnet(precision):   # BitNet quantises layer inputs instead
         return None
     bits = ACT_BITS_FOR_EXTREME if precision in ("ternary", "binary") else _bits(precision)
-    return ActQuantizer(bits, samples=calib_acts)
+    return ActQuantizer(bits, samples=calib_acts, s=1.0 if latent_scale == "unit" else None)
 
 
 def input_quantizer(precision):

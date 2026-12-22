@@ -452,3 +452,92 @@ def test_bitnet_ablation_precisions():
     assert all(l.kernel_quantizer.frozen_beta is None and l.input_quantizer is not None
                for l in m3.dense_layers)
     assert math.isclose(expected_absmean(1.0), math.sqrt(2 / math.pi))
+
+
+# ---- study 6: hls4ml export / emulation ----
+
+def test_hls_keys_keep_run_ids():
+    from hpt.train import CONFIG_KEYS, parse_args, run_id
+    a = parse_args(["--arm", "mup", "--width", "256", "--eta0", "0.01", "--precision", "fixed4"])
+    cfg = {k: getattr(a, k) for k in CONFIG_KEYS}
+    assert "save_model" not in CONFIG_KEYS             # output path, not part of the run
+    legacy = {k: v for k, v in cfg.items() if k != "latent_scale"}
+    assert run_id(cfg) == run_id(legacy)
+    assert run_id({**cfg, "latent_scale": "unit"}) != run_id(cfg)
+
+
+def test_latent_scale_unit_is_standard_qkeras():
+    from qkeras import quantized_bits, quantized_relu
+    from hpt.quant import act_quantizer, layer_quantizers
+    w = tf.constant(np.random.default_rng(0).normal(0, 0.4, (64, 32)).astype(np.float32))
+    for bits in (4, 8):
+        kq, bq = layer_quantizers(f"fixed{bits}", "hidden", "latent", 0.05, latent_scale="unit")
+        ref = quantized_bits(bits, 0, alpha=1)(w).numpy()
+        np.testing.assert_array_equal(kq(w).numpy(), ref)
+        np.testing.assert_array_equal(bq(w).numpy(), ref)
+        h = tf.constant(np.random.default_rng(1).normal(0.3, 0.6, (256,)).astype(np.float32))
+        np.testing.assert_array_equal(act_quantizer(f"fixed{bits}", latent_scale="unit")(h).numpy(),
+                                      quantized_relu(bits, 0)(h).numpy())
+
+
+def test_exact_grid():
+    from hpt.hls_export import exact_grid
+    # small values must not collapse to code 0 (regression: fixed<1,17> zeroed a readout)
+    t, v = exact_grid([0.031005859375, 0.0, -0.031005859375], 16)
+    assert t == "fixed<8,-4>" and v[0] == 0.031005859375
+    # STE float noise is snapped away
+    t, v = exact_grid([0.2265625 + 3e-8, -0.2265625], 16)
+    assert t == "fixed<6,-1>" and v[0] == 0.2265625
+    # non-dyadic (u-muP multiplier sqrt(2)/8 at fan_in 64) -> no exact type within the cap
+    assert exact_grid(np.array([1, 2, 3]) * 2 ** -2.5, 12)[0] is None
+
+
+def _toy_model(arm, width, precision, seed=0):
+    from hpt.model import build_mlp
+    m, _ = build_mlp(arm, width, 3, precision, "latent", 64, seed)
+    return m
+
+
+def test_hls_export_exact_and_emulator(tmp_path):
+    """exact policy through hls4ml reproduces the Python model; the NumPy emulator equals
+    hls4ml's compiled C++ under narrow policies; u-muP at fan_in 64 is flagged non-exact."""
+    pytest.importorskip("hls4ml")
+    from hpt.fixed_emu import emulate
+    from hpt.hls_export import convert, effective_layers, hls_config, keras_twin, profile_ranges
+    X = np.random.default_rng(0).normal(0, 1.5, (300, 16)).astype(np.float32)
+    m = _toy_model("mup", 32, "fixed4")
+    L = effective_layers(m)
+    km = keras_twin(L)
+    cfg, notes = hls_config(km, L, "exact")
+    assert notes["nonexact_weights"] == []
+    hm = convert(km, cfg, tmp_path / "exact")
+    np.testing.assert_allclose(np.asarray(hm.predict(X)).reshape(-1, 5), m.predict(X, verbose=0), atol=1e-6)
+    rng = profile_ranges(km, X)
+    for pol in ("default16", "scan12", "auto"):
+        cfg, _ = hls_config(km, L, pol, "fixed", rng)
+        hm = convert(km, cfg, tmp_path / pol)
+        h = np.asarray(hm.predict(X), np.float64).reshape(-1, 5)
+        np.testing.assert_allclose(emulate(hm, X), h, rtol=0, atol=1e-6 * max(1, np.abs(h).max()))
+    mu = _toy_model("umup", 64, "fixed4")
+    Lu = effective_layers(mu)
+    _, notes = hls_config(keras_twin(Lu), Lu, "exact")
+    assert notes["nonexact_weights"] == ["dense_1.weight", "dense_2.weight"]
+
+
+def test_fixed_emu_rounding_modes():
+    from hpt.fixed_emu import _round_shift
+    k = np.array([-7, -6, -5, -3, -2, -1, 1, 2, 3, 5, 6, 7], np.int64)       # / 4
+    exp = {"TRN": np.floor(k / 4), "RND": np.floor(k / 4 + 0.5),
+           "RND_CONV": np.round(k / 4), "TRN_ZERO": np.trunc(k / 4)}
+    for mode, e in exp.items():
+        np.testing.assert_array_equal(_round_shift(k, 2, mode), e.astype(np.int64), err_msg=mode)
+
+
+def test_fixed_emu_c_kernel_matches_numpy():
+    from hpt.fixed_emu import _round_shift, dense_round
+    rng = np.random.default_rng(0)
+    x = rng.integers(-2 ** 12, 2 ** 12, (40, 24))
+    w = rng.integers(-2 ** 15, 2 ** 15, (24, 16))
+    for mode in ("TRN", "RND", "RND_CONV", "TRN_ZERO", "RND_ZERO", "RND_MIN_INF", "RND_INF"):
+        np.testing.assert_array_equal(dense_round(x, w, 7, mode),
+                                      _round_shift(x[:, :, None] * w[None], 7, mode).sum(1), err_msg=mode)

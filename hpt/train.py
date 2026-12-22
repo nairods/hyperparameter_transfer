@@ -78,6 +78,13 @@ def parse_args(argv=None):
                    help="Adam LR multiplier of HGQ's trainable bit-width variables")
     p.add_argument("--hidden-lr-exp", type=float, default=1.0,
                    help="muP hidden-layer LR multiplier (d_base/fan_in)**exp (1: muP, 0.5: 1/sqrt(fan_in))")
+    p.add_argument("--latent-scale", default="init", choices=["init", "unit"],
+                   help="unit: standard QKeras workflow, quantized_bits(b,0,alpha=1) kernels / biases and "
+                        "quantized_relu(b,0) activations (frozen-grid precisions only)")
+    p.add_argument("--save-model", default=None,
+                   help="save the trained weights (Keras HDF5) for hpt.hls_export; the model is rebuilt "
+                        "from the run's config, so the file holds weights only. 'auto': "
+                        "<out-dir>/<sweep>/models/<run id>.h5")
     p.add_argument("--diag", action="store_true",
                    help="record gradient / update / scale / activation sizes at diagnostic steps "
                         "(steps 0-9, after epochs 1 and 5, last step); see hpt/diagnostics.py")
@@ -96,7 +103,7 @@ CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed
                "depth_base", "mup_readout", "norm", "weight_decay", "no_bias", "calib_width",
                "calib_what", "calib_rule", "hidden_dims", "schedule", "task",
                "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "diag",
-               "hidden_lr_exp")
+               "hidden_lr_exp", "latent_scale")
 # keys left out of the run-id hash when they have their default value, so that run ids made before
 # the key existed stay valid
 HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_scaling": "none",
@@ -105,7 +112,7 @@ HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_sca
                       "calib_what": "all", "calib_rule": "mse", "hidden_dims": "",
                       "schedule": "warmup_cosine", "task": "multiclass", "hgq_beta": 3e-6,
                       "hgq_beta_exp": 0.0, "hgq_bw_lr_mult": 1.0, "diag": False,
-                      "hidden_lr_exp": 1.0}
+                      "hidden_lr_exp": 1.0, "latent_scale": "init"}
 
 
 def run_id(cfg):
@@ -146,6 +153,60 @@ def lr_factor(step, total, warmup_frac, final_frac, schedule="warmup_cosine"):
     return final_frac + (1 - final_frac) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
 
 
+
+def load_calib(args):
+    """Calibration data for range_mode calib (None, None otherwise)."""
+    if args.range_mode != "calib":
+        return None, None
+    cw = {0: args.d_base, -1: args.width}.get(args.calib_width, args.calib_width)
+    cpath = args.calib_file or os.path.join(PROJECT_DIR, args.calib_dir, f"{args.arm}_D{cw}.npz")
+    c = np.load(cpath)
+    calib = []
+    for i in range(args.depth + 1):
+        k = c[f"kernel_{i}"]
+        entry = {"kernel": k, "rule": args.calib_rule,
+                 "absmax": float(c[f"kernel_absmax_{i}"]) if f"kernel_absmax_{i}" in c.files
+                 else float(np.abs(k).max())}
+        if args.calib_what == "all":
+            entry["bias"] = c[f"bias_{i}"]
+            entry["acts"] = c[f"acts_{i}"] if f"acts_{i}" in c.files else None
+        calib.append(entry)
+    result_calib = {"file": cpath, "width": cw, "what": args.calib_what, "rule": args.calib_rule}
+    return calib, result_calib
+
+
+def build_model(args, n_out, calib=None):
+    """The model of one run (also used by hpt.hls_export to rebuild a trained model)."""
+    from .model import build_mlp
+    hgq = args.precision == "hgq"
+    if hgq:
+        from .hgq_layers import build_hgq_mlp
+        from .model import layer_plan
+        plan = layer_plan(args.arm, args.width, args.depth, args.d_base, args.hidden_dims,
+                          n_out=n_out, umup_input_lr=args.umup_input_lr,
+                          readout_zero_init=args.readout_zero_init, mup_readout=args.mup_readout,
+                          hidden_lr_exp=args.hidden_lr_exp)
+        model, layer_info = build_hgq_mlp(plan, args.hgq_beta, args.hgq_beta_exp, args.width,
+                                          args.d_base, args.seed, bw_lr_mult=args.hgq_bw_lr_mult)
+    elif args.arch == "resmlp":
+        from .model import build_resmlp
+        model, layer_info = build_resmlp(args.arm, args.width, args.depth, args.precision,
+                                         args.scale_mode, args.d_base, args.seed,
+                                         umup_input_lr=args.umup_input_lr,
+                                         depth_scaling=args.depth_scaling, depth_base=args.depth_base,
+                                         mup_readout=args.mup_readout)
+    else:
+        model, layer_info = build_mlp(args.arm, args.width, args.depth, args.precision,
+                                      args.scale_mode, args.d_base, args.seed,
+                                      umup_input_lr=args.umup_input_lr,
+                                      readout_zero_init=args.readout_zero_init, calib=calib,
+                                      mup_readout=args.mup_readout, norm=args.norm,
+                                      use_bias=not args.no_bias, hidden_dims=args.hidden_dims,
+                                      n_out=n_out, hidden_lr_exp=args.hidden_lr_exp,
+                                      latent_scale=args.latent_scale)
+    return model, layer_info
+
+
 def main(argv=None):
     args = parse_args(argv)
     if args.precision == "fp32":
@@ -177,50 +238,12 @@ def main(argv=None):
         ytr, yva = (np.isin(a, sig).astype(np.int64) for a in (ytr, yva))
     n_out = 1 if binary else 5
 
-    calib = None
-    result_calib = None
-    if args.range_mode == "calib":
-        cw = {0: args.d_base, -1: args.width}.get(args.calib_width, args.calib_width)
-        cpath = args.calib_file or os.path.join(PROJECT_DIR, args.calib_dir, f"{args.arm}_D{cw}.npz")
-        c = np.load(cpath)
-        calib = []
-        for i in range(args.depth + 1):
-            k = c[f"kernel_{i}"]
-            entry = {"kernel": k, "rule": args.calib_rule,
-                     "absmax": float(c[f"kernel_absmax_{i}"]) if f"kernel_absmax_{i}" in c.files
-                     else float(np.abs(k).max())}
-            if args.calib_what == "all":
-                entry["bias"] = c[f"bias_{i}"]
-                entry["acts"] = c[f"acts_{i}"] if f"acts_{i}" in c.files else None
-            calib.append(entry)
-        result_calib = {"file": cpath, "width": cw, "what": args.calib_what, "rule": args.calib_rule}
+    calib, result_calib = load_calib(args)
+    model, layer_info = build_model(args, n_out, calib)
     hgq = args.precision == "hgq"
-    if hgq:
-        from .hgq_layers import build_hgq_mlp
-        from .model import layer_plan
-        plan = layer_plan(args.arm, args.width, args.depth, args.d_base, args.hidden_dims,
-                          n_out=n_out, umup_input_lr=args.umup_input_lr,
-                          readout_zero_init=args.readout_zero_init, mup_readout=args.mup_readout,
-                          hidden_lr_exp=args.hidden_lr_exp)
-        model, layer_info = build_hgq_mlp(plan, args.hgq_beta, args.hgq_beta_exp, args.width,
-                                          args.d_base, args.seed, bw_lr_mult=args.hgq_bw_lr_mult)
-    elif args.arch == "resmlp":
-        from .model import build_resmlp
-        model, layer_info = build_resmlp(args.arm, args.width, args.depth, args.precision,
-                                         args.scale_mode, args.d_base, args.seed,
-                                         umup_input_lr=args.umup_input_lr,
-                                         depth_scaling=args.depth_scaling, depth_base=args.depth_base,
-                                         mup_readout=args.mup_readout)
-    else:
-        model, layer_info = build_mlp(args.arm, args.width, args.depth, args.precision,
-                                      args.scale_mode, args.d_base, args.seed,
-                                      umup_input_lr=args.umup_input_lr,
-                                      readout_zero_init=args.readout_zero_init, calib=calib,
-                                      mup_readout=args.mup_readout, norm=args.norm,
-                                      use_bias=not args.no_bias, hidden_dims=args.hidden_dims,
-                                      n_out=n_out, hidden_lr_exp=args.hidden_lr_exp)
 
     steps_per_epoch = len(Xtr) // args.batch_size
+
     total_steps = args.max_steps or steps_per_epoch * args.epochs
     n_epochs = math.ceil(total_steps / steps_per_epoch)
 
@@ -433,13 +456,22 @@ def main(argv=None):
         os.makedirs(os.path.dirname(os.path.abspath(args.save_calib)), exist_ok=True)
         np.savez(args.save_calib, **arrs)
         result["calib_saved"] = args.save_calib
+    if args.save_model and not diverged:
+        mpath = (os.path.join(out_dir, "models", rid + ".h5") if args.save_model == "auto"
+                 else args.save_model)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(mpath)), exist_ok=True)
+        except FileExistsError:       # EOS can report a concurrent mkdir this way
+            pass
+        (model.inner if hgq else model).save_weights(mpath)
+        result["model_saved"] = os.path.abspath(mpath)
     if args.eval_test and not diverged:
         (result["test_loss"], result["test_acc"], result["test_auc"],
          result["test_auc_per_class"]) = evaluate(d["X_test"], d["y_test"], with_auc=True)
 
-    try:   # EOS: exist_ok can still raise when several jobs create the directory at once
+    try:
         os.makedirs(out_dir, exist_ok=True)
-    except FileExistsError:
+    except FileExistsError:           # EOS can report a concurrent mkdir this way
         pass
     tmp = out_path + f".tmp{os.getpid()}"
     with open(tmp, "w") as f:
