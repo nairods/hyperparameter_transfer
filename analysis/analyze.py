@@ -37,7 +37,9 @@ def collect(sweep):
         return pd.concat([p for p in parts if len(p)], ignore_index=True)
     res_dir = os.path.join(PROJECT_DIR, "results", sweep)
     cache = os.path.join(PROJECT_DIR, "results", f"{sweep}.csv")
-    if os.path.exists(cache) and os.path.isdir(res_dir) and os.path.getmtime(cache) > os.path.getmtime(res_dir):
+    # use the summary CSV if it is newer than the raw JSONs, or if the raw JSONs are absent (a fresh
+    # clone only has results/<sweep>.csv: raw per-run JSONs are not tracked in git)
+    if os.path.exists(cache) and (not os.path.isdir(res_dir) or os.path.getmtime(cache) > os.path.getmtime(res_dir)):
         df = pd.read_csv(cache, low_memory=False)
         if "_cache_v" in df.columns and (df["_cache_v"] == CACHE_VERSION).all():
             df["tag"] = df["tag"].fillna("")
