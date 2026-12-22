@@ -1,13 +1,23 @@
 # Submitted by condor/submit.sh, which copies run.sh + the args file to AFS (standard schedds refuse /eos paths).
+# $(LOGDIR) is set on the condor_submit command line by submit.sh (~/hpt_condor_logs/<sweep>).
+# One job per line of jobs.args; each line is "<JobFlavour> <arguments for run.sh>", see the
+# "queue ... from" statement at the bottom.
 universe       = vanilla
 executable     = $(LOGDIR)/run.sh
+# site.env lands in the job's scratch directory next to run.sh, which sources it
 transfer_input_files = $(LOGDIR)/site.env
 arguments      = $(args)
 output         = $(LOGDIR)/$(ClusterId).$(ProcId).out
 error          = $(LOGDIR)/$(ClusterId).$(ProcId).err
 log            = $(LOGDIR)/$(ClusterId).log
+# 4 cores per job: run.sh sets the TF / OpenMP thread counts from _CONDOR_NUM_CPUS
 request_cpus   = 4
 request_memory = 6 GB
+# CERN-specific wall-time class (longlunch 2 h, workday 8 h, tomorrow 1 day), chosen per chunk
+# from its estimated cost by sweeps/make_sweep.py (or forced with HPT_FLAVOUR)
 +JobFlavour    = "$(flavour)"
+# re-run a job that exits non-zero (run.sh exits 1 if any run of its chunk failed); finished runs
+# are skipped on the retry because their result JSON already exists
 max_retries    = 2
+# first word of each line -> $(flavour), the rest of the line -> $(args)
 queue flavour,args from $(LOGDIR)/jobs.args

@@ -1,5 +1,24 @@
 """Export a trained hpt model to hls4ml and emulate it (study 6: Python vs HLS degradation).
 
+Pipeline position (see docs/hls_pipeline.md for the full picture)::
+
+    hpt.train --save-model  ->  load_trained  ->  effective_layers  ->  keras_twin
+        ->  hls_config(policy)  ->  convert  ->  hpt.fixed_emu.emulate / hls4ml predict  (hpt.hls_eval)
+
+Entry points: load_trained, effective_layers, keras_twin, hls_config, convert, profile_ranges /
+layer_preacts (non-HGQ models) and hgq_proxy (HGQ models). hpt.hls_eval drives them; typical use::
+
+    args, model, result = load_trained("results/hls_width/<run>.json")
+    layers = effective_layers(model)
+    keras_model = keras_twin(layers)
+    cfg, notes = hls_config(keras_model, layers, "scan16", "fixed", profile_ranges(keras_model, X))
+    hls_model = convert(keras_model, cfg, "/tmp/prj", compile=False)
+
+Type strings follow hls4ml's config syntax: "fixed<W,I>" / "ufixed<W,I>" is ap_fixed / ap_ufixed with
+W total bits and I integer bits (the sign bit counts as an integer bit for "fixed"; I may be negative
+or larger than W), optionally followed by the quantisation (rounding) mode and the overflow mode,
+e.g. "fixed<19,9,RND,SAT>". Omitted modes are ap_fixed's defaults TRN (floor) and WRAP.
+
 The trained model is rebuilt from its run config (hpt.train.build_model) and its saved weights
 (--save-model). For the QKeras-style precisions it is exported as a plain Keras model:
 Dense(W_eff = m * Q(W), Q(b)) -> Activation(relu) per hidden layer, with every hls4ml type set
@@ -40,109 +59,171 @@ POLICIES = ("exact", "auto", "standard", "default16")
 # ------------------------------------------------------------------ rebuild the trained model
 
 def load_trained(result_json, weights=None):
-    """(args, model, result) of a finished run with saved weights."""
+    """Rebuild a finished run's model and load its saved weights.
+
+    Args:
+        result_json: path of the run's result JSON (written by hpt.train; holds "config" and, when the
+            run used --save-model, "model_saved").
+        weights: optional weight file overriding result["model_saved"].
+
+    Returns:
+        (args, model, result): the run's argparse namespace (hpt.train.parse_args filled from the
+        stored config), the Keras model with the trained weights, and the parsed result dict.
+    """
     from .train import build_model, parse_args
-    r = json.load(open(result_json))
-    c = r["config"]
-    a = parse_args(["--arm", c["arm"], "--width", str(c["width"]), "--eta0", str(c["eta0"])])
-    for k, v in c.items():
-        if hasattr(a, k):
-            setattr(a, k, v)
-    if a.range_mode != "init":
+    result = json.load(open(result_json))
+    config = result["config"]
+    # parse_args needs the required flags; every other stored config value is then copied over
+    args = parse_args(["--arm", config["arm"], "--width", str(config["width"]),
+                       "--eta0", str(config["eta0"])])
+    for key, value in config.items():
+        if hasattr(args, key):
+            setattr(args, key, value)
+    if args.range_mode != "init":
         raise ValueError("export needs range_mode init (calibrated ranges are not stored)")
-    n_out = 1 if a.task != "multiclass" else 5
-    model, _ = build_model(a, n_out)
-    path = weights or r.get("model_saved")
-    (model.inner if a.precision == "hgq" else model).load_weights(path)
-    return a, model, r
+    n_out = 1 if args.task != "multiclass" else 5
+    model, _ = build_model(args, n_out)
+    path = weights or result.get("model_saved")
+    # HGQ models wrap the Keras model whose weights were saved
+    (model.inner if args.precision == "hgq" else model).load_weights(path)
+    return args, model, result
 
 
 # ------------------------------------------------------------------ exact fixed-point types
 
 def exact_grid(values, max_bits=40, signed=True, tol=1e-3):
-    """(type, snapped values): the smallest fixed<W,I> holding every value exactly, and the values
-    snapped onto its grid (removes the ~1e-8 float noise of the STE expression w + (q - w)).
-    (None, values) if they are not on a power-of-two grid within max_bits."""
-    v = np.asarray(values, np.float64)
-    nz = v[v != 0]
-    if nz.size == 0:
-        return ("fixed<2,1>" if signed else "ufixed<1,1>"), v
-    e0 = -int(math.floor(math.log2(np.abs(nz).min())))      # smallest value -> code >= 1
-    for e in range(e0, e0 + max_bits):                      # LSB 2^-e
-        k = nz * 2.0 ** e
-        if np.all(np.abs(k - np.round(k)) < tol):
-            int_bits = int(math.ceil(math.log2(np.abs(np.round(k)).max() + 1)))
-            w = int_bits + (1 if signed else 0)
-            if w > max_bits:
-                break
-            return f"{'fixed' if signed else 'ufixed'}<{w},{w - e}>", np.round(v * 2.0 ** e) / 2.0 ** e
-    return None, v
+    """Smallest fixed-point type holding every value exactly, and the values snapped onto its grid.
+
+    Snapping removes the ~1e-8 float noise of the straight-through-estimator expression w + (q - w),
+    so the exported weights sit exactly on the quantiser grid.
+
+    Args:
+        values: array-like of floats.
+        max_bits: largest total width W accepted.
+        signed: search "fixed" (True) or "ufixed" (False) types.
+        tol: tolerance, in units of the candidate LSB, for a value to count as on the grid.
+
+    Returns:
+        (type_string, snapped float64 array), e.g. ("fixed<8,-4>", ...); (None, values as float64) if
+        the values are not on a power-of-two grid representable within max_bits.
+    """
+    values = np.asarray(values, np.float64)
+    nonzero = values[values != 0]
+    if nonzero.size == 0:
+        return ("fixed<2,1>" if signed else "ufixed<1,1>"), values
+    # Start at the coarsest LSB on which the smallest |value| still has an integer code >= 1: any
+    # coarser grid cannot hold it exactly (regression: fixed<1,17> rounded a small readout to 0).
+    first_exponent = -int(math.floor(math.log2(np.abs(nonzero).min())))
+    for exponent in range(first_exponent, first_exponent + max_bits):     # LSB = 2^-exponent
+        codes = nonzero * 2.0 ** exponent
+        if np.all(np.abs(codes - np.round(codes)) < tol):
+            int_bits = int(math.ceil(math.log2(np.abs(np.round(codes)).max() + 1)))
+            width = int_bits + (1 if signed else 0)
+            if width > max_bits:
+                break                                   # finer grids only need more bits
+            snapped = np.round(values * 2.0 ** exponent) / 2.0 ** exponent
+            return f"{'fixed' if signed else 'ufixed'}<{width},{width - exponent}>", snapped
+    return None, values
 
 
 def exact_type(values, max_bits=40, signed=True):
+    """Type string of exact_grid (None if the values are not on a power-of-two grid)."""
     return exact_grid(values, max_bits, signed)[0]
 
 
 def rounded_type(values, bits):
-    """fixed<W,I,RND_CONV,SAT> with `bits` significant bits below the largest magnitude."""
-    m = float(np.abs(values).max()) or 1.0
-    i = int(math.floor(math.log2(m))) + 2           # integer bits incl. sign
-    return f"fixed<{bits + 1},{i},RND_CONV,SAT>"
+    """fixed<bits+1, I, RND_CONV, SAT> with `bits` significant bits below the largest magnitude.
+
+    Used for weights not on a power-of-two grid: I (integer bits incl. sign) covers max |values|;
+    values are rounded half-to-even and saturate if rounding up crosses the top of the range.
+    """
+    max_abs = float(np.abs(values).max()) or 1.0
+    int_bits = int(math.floor(math.log2(max_abs))) + 2           # integer bits incl. sign
+    return f"fixed<{bits + 1},{int_bits},RND_CONV,SAT>"
 
 
 # ------------------------------------------------------------------ QKeras-style MLP export
 
 def effective_layers(model):
-    """[{W, b, act: (bits, s) or None, w_bits}, ...] of a non-HGQ MLP (what the forward pass uses)."""
-    out = []
-    for i, l in enumerate(model.dense_layers):
-        bitnet = getattr(l, "input_quantizer", None) is not None    # dropped in HLS (as the benchmark)
-        W = (l.rule.multiplier * l.quantized_kernel()).numpy()
-        b = l.quantized_bias().numpy() if l.use_bias else np.zeros(W.shape[1], np.float32)
-        kq = l.kernel_quantizer
-        aq = model.act_qs[i] if i < len(model.act_qs) else None
+    """What the forward pass of a non-HGQ hpt MLP actually uses, one dict per dense layer.
+
+    Keys:
+        W, b: float32 effective kernel m * Q(W) (multiplier folded in) and quantised bias, snapped
+            onto their quantiser grids (exact_grid) where a quantiser exists.
+        act: (bits, s) of the quantised ReLU after the layer (s: its range), None if float / last layer.
+        w_bits: weight bits of the layer's quantiser (2 for ternary / binary, 8 for BitNet whose
+            beta is Q1.7), None for FP32.
+        bitnet: True for BitNet layers (their per-sample input quantiser is dropped in HLS).
+        multiplier, role: the parametrisation's multiplier and the layer role (input/hidden/output).
+    """
+    layers = []
+    for i, dense in enumerate(model.dense_layers):
+        bitnet = getattr(dense, "input_quantizer", None) is not None    # dropped in HLS (as the benchmark)
+        W = (dense.rule.multiplier * dense.quantized_kernel()).numpy()
+        b = dense.quantized_bias().numpy() if dense.use_bias else np.zeros(W.shape[1], np.float32)
+        kernel_q = dense.kernel_quantizer
+        act_q = model.act_qs[i] if i < len(model.act_qs) else None
         # snap STE float noise away so the twin sits exactly on the quantiser grid
-        if kq is not None:
+        if kernel_q is not None:
             W = exact_grid(W, max_bits=40)[1].astype(np.float32)
-        if l.bias_quantizer is not None and l.use_bias:
+        if dense.bias_quantizer is not None and dense.use_bias:
             b = exact_grid(b, max_bits=40)[1].astype(np.float32)
-        kind = getattr(kq, "kind", None)
+        kind = getattr(kernel_q, "kind", None)
         w_bits = (8 if bitnet else                       # beta is Q1.7
-                  getattr(kq, "bits", None) or (2 if kind in ("ternary", "binary") else None))
-        out.append({"W": W, "b": b, "act": (aq.bits, aq.s) if aq is not None else None,
-                    "w_bits": w_bits, "bitnet": bitnet, "multiplier": l.rule.multiplier, "role": l.role})
-    return out
+                  getattr(kernel_q, "bits", None) or (2 if kind in ("ternary", "binary") else None))
+        layers.append({"W": W, "b": b, "act": (act_q.bits, act_q.s) if act_q is not None else None,
+                       "w_bits": w_bits, "bitnet": bitnet, "multiplier": dense.rule.multiplier,
+                       "role": dense.role})
+    return layers
 
 
 def keras_twin(layers, n_in=16):
-    """Plain Keras model with the effective weights (float); its output equals ours up to float error."""
+    """Plain Keras model with the effective weights (float); its output equals ours up to float error.
+
+    Layer names are fixed because hls_config addresses them: "x_in" (hls4ml reserves the name "input"),
+    "dense_<i>" and "relu_<i>" (no ReLU after the last layer, which outputs logits).
+    """
     import tensorflow as tf
     x = inp = tf.keras.layers.Input((n_in,), name="x_in")
-    for i, L in enumerate(layers):
-        d = tf.keras.layers.Dense(L["W"].shape[1], name=f"dense_{i}")
-        x = d(x)
-        d.set_weights([L["W"], L["b"]])
+    for i, layer in enumerate(layers):
+        dense = tf.keras.layers.Dense(layer["W"].shape[1], name=f"dense_{i}")
+        x = dense(x)
+        dense.set_weights([layer["W"], layer["b"]])
         if i < len(layers) - 1:
             x = tf.keras.layers.Activation("relu", name=f"relu_{i}")(x)
     return tf.keras.Model(inp, x, name="hpt_mlp")
 
 
 def _act_type(act):
+    """hls4ml type of a QKeras quantized_relu with `bits` bits and range s (a power of two):
+    ufixed<bits, log2 s>, rounded half-to-even and saturating like QKeras."""
     bits, s = act
     return f"ufixed<{bits},{int(round(math.log2(s)))},RND_CONV,SAT>"
 
 
-def _int_bits(r):
-    """integer bits (incl. sign) holding |z| <= r with one bit of headroom"""
-    return int(math.ceil(math.log2(max(r, 1e-3)))) + 2
+def _int_bits(max_abs):
+    """integer bits (incl. sign) holding |z| <= max_abs with one bit of headroom"""
+    return int(math.ceil(math.log2(max(max_abs, 1e-3)))) + 2
 
 
 def hls_config(km, layers, policy, weight_mode="fixed", ranges=None):
-    """hls4ml config for keras_twin(layers) under a precision policy. ranges: max |z| per layer
-    (needed by scan<W> and by BitNet's standard policy)."""
+    """hls4ml config (granularity "name") for keras_twin(layers) under a precision policy.
+
+    Args:
+        km: the Keras twin (keras_twin(layers)).
+        layers: effective_layers(model).
+        policy: "exact", "auto", "standard", "default16" or "scan<W>" (module docstring).
+        weight_mode: "fixed" (non-grid weights rounded to the layer's bits + 1) or "float" (31 bits).
+        ranges: max |z| per dense layer (profile_ranges); needed by scan<W> and BitNet's standard policy.
+
+    Returns:
+        (cfg, notes): the config dict for hls4ml.converters.convert_from_keras_model and
+        {"nonexact_weights": ["dense_<i>.weight", ...]}, the quantised tensors not on a power-of-two grid.
+    """
     import hls4ml
     cfg = hls4ml.utils.config_from_keras_model(km, granularity="name", backend="Vivado")
     cfg["Model"].update({"Strategy": "Latency", "ReuseFactor": 1})
+    # model default: the type of every tensor not set below ("auto" leaves FP32 tensors on it)
     default = {"exact": "fixed<64,32>", "auto": "fixed<16,6>", "standard": "fixed<24,12>",
                "default16": "fixed<16,6>"}.get(policy, "fixed<16,6>")
     cfg["Model"]["Precision"] = default
@@ -151,67 +232,75 @@ def hls_config(km, layers, policy, weight_mode="fixed", ranges=None):
     names["x_in"]["Precision"]["result"] = ("fixed<64,32>" if policy == "exact" else
                                             "fixed<19,9,RND,SAT>" if bitnet_std else "fixed<16,6>")
     notes = {"nonexact_weights": []}
-    for i, L in enumerate(layers):
-        p = names[f"dense_{i}"]["Precision"]
-        fp32 = L["act"] is None and L["w_bits"] is None
-        for key, vals, bits in (("weight", L["W"], L["w_bits"]), ("bias", L["b"], None)):
+    for i, layer in enumerate(layers):
+        precision = names[f"dense_{i}"]["Precision"]
+        fp32 = layer["act"] is None and layer["w_bits"] is None
+        for key, vals, bits in (("weight", layer["W"], layer["w_bits"]), ("bias", layer["b"], None)):
             if fp32 and policy != "exact":
-                p[key] = default                         # FP32 model: post-training quantisation
+                precision[key] = default                 # FP32 model: post-training quantisation
                 continue
-            t = exact_type(vals, max_bits=(bits or 8) + 8 if key == "weight" else 24)   # snapped in effective_layers
+            # already snapped in effective_layers, so an exact type exists if the grid is dyadic
+            t = exact_type(vals, max_bits=(bits or 8) + 8 if key == "weight" else 24)
             if t is None:
                 if not fp32:
                     notes["nonexact_weights"].append(f"dense_{i}.{key}")
                 t = (rounded_type(vals, 31) if (policy == "exact" or weight_mode == "float")
                      else rounded_type(vals, (bits or 16) + 1))
-            p[key] = t
+            precision[key] = t
         if policy == "exact":
-            p["accum"] = p["result"] = "fixed<64,32>"
+            precision["accum"] = precision["result"] = "fixed<64,32>"
         elif policy == "default16":
-            p["accum"] = p["result"] = "fixed<16,6>"
+            precision["accum"] = precision["result"] = "fixed<16,6>"
         elif policy.startswith("scan"):
-            w = int(policy[4:])
-            p["accum"] = p["result"] = f"fixed<{w},{_int_bits(ranges[i])}>"
+            accum_width = int(policy[4:])
+            precision["accum"] = precision["result"] = f"fixed<{accum_width},{_int_bits(ranges[i])}>"
         elif bitnet_std:
-            ib = _int_bits(ranges[i])
-            p["accum"] = f"fixed<{ib + 18},{ib}>"
-            p["result"] = f"fixed<{ib + 18},{ib},RND,SAT>"
-        lin = names.get(f"dense_{i}_linear")
-        if lin is not None:
-            lin["Precision"]["result"] = p["result"] if p["result"] != "auto" else (
+            # benchmark BitNet path: 18 fractional bits, integer bits from the profiled range
+            int_bits = _int_bits(ranges[i])
+            precision["accum"] = f"fixed<{int_bits + 18},{int_bits}>"
+            precision["result"] = f"fixed<{int_bits + 18},{int_bits},RND,SAT>"
+        # else ("auto" / "standard"): accum / result stay "auto" (inferred by hls4ml)
+        # hls4ml inserts a linear activation "dense_<i>_linear" after each Dense; keep it transparent
+        linear = names.get(f"dense_{i}_linear")
+        if linear is not None:
+            linear["Precision"]["result"] = precision["result"] if precision["result"] != "auto" else (
                 "fixed<64,32>" if policy == "exact" else "auto")
         if i < len(layers) - 1:
-            if L["act"] is not None:
-                r = _act_type(L["act"])
+            if layer["act"] is not None:
+                relu_type = _act_type(layer["act"])      # quantised ReLU: its own grid, every policy
             elif policy == "exact":
-                r = "fixed<64,32>"
+                relu_type = "fixed<64,32>"
             elif policy == "default16":
-                r = "fixed<16,6>"
+                relu_type = "fixed<16,6>"
             elif policy.startswith("scan") or bitnet_std:
-                r = p["result"].replace("fixed<", "ufixed<", 1)
+                # ReLU output is >= 0: the unsigned type of the same W, I gains one bit of range
+                relu_type = precision["result"].replace("fixed<", "ufixed<", 1)
             else:
-                r = "auto"
-            names[f"relu_{i}"]["Precision"]["result"] = r
+                relu_type = "auto"
+            names[f"relu_{i}"]["Precision"]["result"] = relu_type
     return cfg, notes
 
 
 def convert(km, cfg, out_dir, compile=True):
+    """Convert the Keras twin `km` with config `cfg` into an hls4ml ModelGraph (Vivado backend,
+    io_parallel, the benchmark's part and clock) written to out_dir; compile its C++ emulation library
+    if `compile` (needed for hls4ml's predict, not for hpt.fixed_emu)."""
     import hls4ml
-    hm = hls4ml.converters.convert_from_keras_model(
+    hls_model = hls4ml.converters.convert_from_keras_model(
         km, hls_config=cfg, output_dir=str(out_dir), project_name="hpt_mlp", backend="Vivado",
         part=HLS_PART, clock_period=HLS_CLOCK, io_type="io_parallel")
     if compile:
-        hm.compile()
-    return hm
+        hls_model.compile()
+    return hls_model
 
 
 def layer_preacts(km, X):
-    """Pre-activations of every dense layer of the Keras twin on X."""
+    """Pre-activations (float, list of arrays) of every dense layer of the Keras twin on X."""
     import tensorflow as tf
-    n = sum(1 for l in km.layers if l.name.startswith("dense_"))
-    sub = tf.keras.Model(km.input, [km.get_layer(f"dense_{i}").output for i in range(n)])
-    zs = sub.predict(X, batch_size=4096, verbose=0)
-    return zs if isinstance(zs, list) else [zs]
+    n_dense = sum(1 for layer in km.layers if layer.name.startswith("dense_"))
+    submodel = tf.keras.Model(km.input, [km.get_layer(f"dense_{i}").output for i in range(n_dense)])
+    preacts = submodel.predict(X, batch_size=4096, verbose=0)
+    return preacts if isinstance(preacts, list) else [preacts]
 
 
 def profile_ranges(km, X):
@@ -223,25 +312,42 @@ def profile_ranges(km, X):
 
 def hgq_proxy(model, X_calib):
     """HGQ proxy model of an hpt HGQMLP, with power-of-two multipliers folded into the kernels.
-    Returns (proxy, notes)."""
+
+    HGQ's proxy converter only knows HDense (y = x @ Q(W) + b), while hpt's ScaledHDense computes
+    m * (x @ Q(W)) + b. For m = 2^k, m * Q(W) is Q'(m * W) where Q' has k fewer fractional bits (the
+    quantisation grid scales with the kernel), so the multiplier is folded exactly. Non-power-of-two
+    multipliers are folded the same way but are then only approximate: they are listed in
+    notes["nonpo2_multiplier"].
+
+    NOTE: modifies `model` in place (kernels, bit-widths, rule and layer class); run the Python
+    predictions before calling this.
+
+    Args:
+        model: hpt HGQMLP (load_trained of an hgq run).
+        X_calib: inputs for HGQ's trace_minmax (sets the activation ranges of the proxy).
+
+    Returns:
+        (proxy, notes): the Keras proxy model for hls4ml and {"folded": [...], "nonpo2_multiplier": [...]}
+        with layer names.
+    """
     from HGQ import to_proxy_model, trace_minmax
     notes = {"folded": [], "nonpo2_multiplier": []}
-    for l in model.dense_layers:
-        m = float(l.rule.multiplier)
-        if m == 1.0:
+    for dense in model.dense_layers:
+        multiplier = float(dense.rule.multiplier)
+        if multiplier == 1.0:
             continue
-        k = math.log2(m)
-        if abs(k - round(k)) > 1e-9:
-            notes["nonpo2_multiplier"].append(l.name)
-        l.kernel.assign(l.kernel * m)
-        l.kq.fbw.assign(l.kq.fbw - round(k))      # fractional bits of the folded kernel
-        l.rule = replace(l.rule, multiplier=1.0)
-        notes["folded"].append(l.name)
+        log2_m = math.log2(multiplier)
+        if abs(log2_m - round(log2_m)) > 1e-9:
+            notes["nonpo2_multiplier"].append(dense.name)
+        dense.kernel.assign(dense.kernel * multiplier)
+        dense.kq.fbw.assign(dense.kq.fbw - round(log2_m))      # fractional bits of the folded kernel
+        dense.rule = replace(dense.rule, multiplier=1.0)
+        notes["folded"].append(dense.name)
     # with m = 1 a ScaledHDense computes exactly HDense's forward pass; HGQ's proxy converter
     # dispatches on the class, so present the layers as HDense
     from HGQ.layers import HDense
-    for l in model.dense_layers:
-        if l.rule.multiplier == 1.0:
-            l.__class__ = HDense
+    for dense in model.dense_layers:
+        if dense.rule.multiplier == 1.0:
+            dense.__class__ = HDense
     trace_minmax(model.inner, X_calib, bsz=1024, verbose=False)
     return to_proxy_model(model.inner), notes

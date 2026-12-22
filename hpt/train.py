@@ -1,6 +1,21 @@
 """Train one configuration and write a JSON result.
 
 python -m hpt.train --arm mup --width 256 --precision fixed4 --eta0 0.01 --seed 0 --sweep phase1
+
+Pipeline of one run (``main``):
+  1. parse the CLI and compute the run id from CONFIG_KEYS (``run_id``); if
+     <out-dir>/<sweep>/<run id>.json exists, skip (this makes sweeps re-runnable);
+  2. load the standardised dataset (hpt.data) and build the model (``build_model``:
+     hpt.model.build_mlp / build_resmlp, or hpt.hgq_layers.build_hgq_mlp for --precision hgq);
+  3. group the trainable variables by their ``lr_mult`` attribute and give each group its own
+     Adam with LR eta0 * lr_mult; a shared schedule factor (``lr_factor``) is applied every step;
+  4. train for --epochs epochs (or --max-steps), evaluating on the validation set at every epoch
+     end, and record code-transition rates of quantised weights in a few short windows;
+  5. write the result JSON (config, per-layer rules, learning curves, final metrics, transition
+     rates, optional test metrics and end-of-training scale statistics) atomically.
+
+Other modules import CONFIG_KEYS, parse_args, run_id and build_model to enumerate sweeps and
+rebuild trained models; their names and behaviour are part of the results format.
 """
 import argparse
 import hashlib
@@ -18,6 +33,7 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def parse_args(argv=None):
+    """Parse the hpt.train command line (argv=None: sys.argv). See hpt/README.md for a grouped list."""
     p = argparse.ArgumentParser()
     p.add_argument("--arm", required=True)
     p.add_argument("--width", type=int, required=True)
@@ -97,6 +113,8 @@ def parse_args(argv=None):
     return p.parse_args(argv)
 
 
+# argparse attributes that define a run: stored as result["config"] and hashed into the run id.
+# Changing this tuple (or a default below) changes run ids and breaks the link to existing results.
 CONFIG_KEYS = ("arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", "epochs",
                "max_steps", "batch_size", "warmup_frac", "final_lr_frac", "d_base", "adam_eps",
                "umup_input_lr", "readout_zero_init", "range_mode", "tag", "arch", "depth_scaling",
@@ -116,16 +134,22 @@ HASH_OMIT_DEFAULTS = {"range_mode": "init", "tag": "", "arch": "mlp", "depth_sca
 
 
 def run_id(cfg):
+    """Run id: readable prefix + first 8 hex digits of the SHA-1 of the config.
+
+    E.g. "mup_D256_L3_fixed4_latent_lr0.01_s0_1a2b3c4d" (resmlp: "_R<depth><depth_scaling>_"
+    instead of "_L<depth>_"). Keys in HASH_OMIT_DEFAULTS are dropped from the hashed dict when
+    they have their default value (or None), so adding a new option does not rename old runs.
+    """
     base = (f"{cfg['arm']}_D{cfg['width']}_L{cfg['depth']}_{cfg['precision']}_{cfg['scale_mode']}"
             f"_lr{cfg['eta0']:.4g}_s{cfg['seed']}")
-    hcfg = dict(cfg)
+    hashed_cfg = dict(cfg)
     for k, default in HASH_OMIT_DEFAULTS.items():
-        if hcfg.get(k, default) in (default, None):
-            hcfg.pop(k, None)
+        if hashed_cfg.get(k, default) in (default, None):
+            hashed_cfg.pop(k, None)
     if cfg.get("arch", "mlp") == "resmlp":
         base = base.replace(f"_L{cfg['depth']}_", f"_R{cfg['depth']}{cfg['depth_scaling']}_")
-    h = hashlib.sha1(json.dumps(hcfg, sort_keys=True).encode()).hexdigest()[:8]
-    return f"{base}_{h}"
+    digest = hashlib.sha1(json.dumps(hashed_cfg, sort_keys=True).encode()).hexdigest()[:8]
+    return f"{base}_{digest}"
 
 
 def auc_scores(y, probs):
@@ -146,37 +170,49 @@ def lr_factor(step, total, warmup_frac, final_frac, schedule="warmup_cosine"):
         return 1.0
     if schedule == "cosine":
         return 0.5 * (1 + math.cos(math.pi * min(1.0, step / max(1, total))))
-    warm = max(1, int(round(warmup_frac * total)))
-    if step < warm:
-        return (step + 1) / warm
-    t = (step - warm) / max(1, total - warm)
-    return final_frac + (1 - final_frac) * 0.5 * (1 + math.cos(math.pi * min(1.0, t)))
+    warmup_steps = max(1, int(round(warmup_frac * total)))
+    if step < warmup_steps:
+        return (step + 1) / warmup_steps
+    decay_progress = (step - warmup_steps) / max(1, total - warmup_steps)    # 0 -> 1 over the decay
+    return final_frac + (1 - final_frac) * 0.5 * (1 + math.cos(math.pi * min(1.0, decay_progress)))
 
 
 
 def load_calib(args):
-    """Calibration data for range_mode calib (None, None otherwise)."""
+    """Calibration data for range_mode calib (None, None otherwise).
+
+    Returns (calib, result_calib): calib is a list with one dict per dense layer ("kernel", "rule",
+    "absmax", and with --calib-what all also "bias", "acts") for hpt.model.build_mlp; result_calib
+    is the summary stored in the result JSON. The file is written by a run with --save-calib.
+    """
     if args.range_mode != "calib":
         return None, None
-    cw = {0: args.d_base, -1: args.width}.get(args.calib_width, args.calib_width)
-    cpath = args.calib_file or os.path.join(PROJECT_DIR, args.calib_dir, f"{args.arm}_D{cw}.npz")
-    c = np.load(cpath)
+    calib_width = {0: args.d_base, -1: args.width}.get(args.calib_width, args.calib_width)
+    calib_path = args.calib_file or os.path.join(PROJECT_DIR, args.calib_dir,
+                                                 f"{args.arm}_D{calib_width}.npz")
+    calib_npz = np.load(calib_path)
     calib = []
     for i in range(args.depth + 1):
-        k = c[f"kernel_{i}"]
-        entry = {"kernel": k, "rule": args.calib_rule,
-                 "absmax": float(c[f"kernel_absmax_{i}"]) if f"kernel_absmax_{i}" in c.files
-                 else float(np.abs(k).max())}
+        kernel = calib_npz[f"kernel_{i}"]
+        # the stored kernel may be a subsample, so prefer the saved true absmax if present
+        entry = {"kernel": kernel, "rule": args.calib_rule,
+                 "absmax": float(calib_npz[f"kernel_absmax_{i}"]) if f"kernel_absmax_{i}" in calib_npz.files
+                 else float(np.abs(kernel).max())}
         if args.calib_what == "all":
-            entry["bias"] = c[f"bias_{i}"]
-            entry["acts"] = c[f"acts_{i}"] if f"acts_{i}" in c.files else None
+            entry["bias"] = calib_npz[f"bias_{i}"]
+            entry["acts"] = calib_npz[f"acts_{i}"] if f"acts_{i}" in calib_npz.files else None
         calib.append(entry)
-    result_calib = {"file": cpath, "width": cw, "what": args.calib_what, "rule": args.calib_rule}
+    result_calib = {"file": calib_path, "width": calib_width, "what": args.calib_what,
+                    "rule": args.calib_rule}
     return calib, result_calib
 
 
 def build_model(args, n_out, calib=None):
-    """The model of one run (also used by hpt.hls_export to rebuild a trained model)."""
+    """The model of one run (also used by hpt.hls_export to rebuild a trained model).
+
+    args: parsed hpt.train arguments. n_out: 5 (multiclass) or 1 (binary task).
+    calib: output of load_calib (MLP only). Returns (model, layer_info).
+    """
     from .model import build_mlp
     hgq = args.precision == "hgq"
     if hgq:
@@ -208,11 +244,12 @@ def build_model(args, n_out, calib=None):
 
 
 def main(argv=None):
+    """Run one configuration end to end; returns the path of the result JSON."""
     args = parse_args(argv)
     if args.precision == "fp32":
         args.range_mode = "init"   # no quantisers -> irrelevant
     cfg = {k: getattr(args, k) for k in CONFIG_KEYS}
-    rid = run_id(cfg)
+    rid = run_id(cfg)          # also the prefix of the per-epoch log lines
     out_dir = os.path.join(args.out_dir, args.sweep)
     out_path = os.path.join(out_dir, rid + ".json")
     if os.path.exists(out_path) and not args.force:
@@ -228,44 +265,47 @@ def main(argv=None):
 
     tf.random.set_seed(args.seed)
     np.random.seed(args.seed)
-    d = load(args.data)
-    Xtr, ytr, Xva, yva = d["X_train"], d["y_train"], d["X_val"], d["y_val"]
+    data = load(args.data)
+    Xtr, ytr, Xva, yva = data["X_train"], data["y_train"], data["X_val"], data["y_val"]
     binary = args.task != "multiclass"
     if binary:   # q/g vs W/Z/top, as the benchmark's main task
-        classes = [str(c) for c in d["classes"]]
-        sig = np.array([classes.index(c) for c in ("w", "z", "t")])
-        d["y_test"] = np.isin(d["y_test"], sig).astype(np.int64)
-        ytr, yva = (np.isin(a, sig).astype(np.int64) for a in (ytr, yva))
+        classes = [str(c) for c in data["classes"]]
+        signal_labels = np.array([classes.index(c) for c in ("w", "z", "t")])
+        data["y_test"] = np.isin(data["y_test"], signal_labels).astype(np.int64)
+        ytr, yva = (np.isin(a, signal_labels).astype(np.int64) for a in (ytr, yva))
     n_out = 1 if binary else 5
 
     calib, result_calib = load_calib(args)
     model, layer_info = build_model(args, n_out, calib)
     hgq = args.precision == "hgq"
 
-    steps_per_epoch = len(Xtr) // args.batch_size
+    steps_per_epoch = len(Xtr) // args.batch_size     # the last partial batch is dropped
 
     total_steps = args.max_steps or steps_per_epoch * args.epochs
     n_epochs = math.ceil(total_steps / steps_per_epoch)
 
-    # one Adam per LR multiplier group; LR is set every step via a shared factor variable
-    groups = {}
+    # one Adam per LR multiplier group; LR is set every step via a shared factor variable.
+    # (Separate optimizers rather than per-variable LRs: Keras 2 Adam has one LR per instance.)
+    lr_groups = {}
     for v in model.trainable_variables:
-        groups.setdefault(float(v.lr_mult), []).append(v)
-    opts = {m: tf.keras.optimizers.Adam(learning_rate=args.eta0 * m, beta_1=0.9, beta_2=0.999,
-                                        epsilon=args.adam_eps) for m in groups}
-    group_list = [(opts[m], args.eta0 * m, groups[m]) for m in groups]
+        lr_groups.setdefault(float(v.lr_mult), []).append(v)
+    optimizers = {m: tf.keras.optimizers.Adam(learning_rate=args.eta0 * m, beta_1=0.9, beta_2=0.999,
+                                              epsilon=args.adam_eps) for m in lr_groups}
+    # [(optimizer, base LR = eta0 * lr_mult, [variables]), ...]
+    group_list = [(optimizers[m], args.eta0 * m, lr_groups[m]) for m in lr_groups]
     all_vars = [v for _, _, vs in group_list for v in vs]
     kernels = [l.kernel for l in model.dense_layers]
     if binary:
-        _bce = tf.keras.losses.BinaryCrossentropy(from_logits=True)
+        bce_loss = tf.keras.losses.BinaryCrossentropy(from_logits=True)
 
         def loss_fn(y, logits):
-            return _bce(tf.cast(y, tf.float32)[:, None], logits)
+            return bce_loss(tf.cast(y, tf.float32)[:, None], logits)
     else:
         loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
 
     @tf.function
     def train_step(x, y, lr_factor_t):
+        # lr_factor_t is passed as a tensor so the traced graph is reused for every step
         for opt, base_lr, _ in group_list:
             opt.learning_rate.assign(base_lr * lr_factor_t)
         with tf.GradientTape() as tape:
@@ -287,62 +327,72 @@ def main(argv=None):
         from .diagnostics import make_diag_step
         diag_step = make_diag_step(model, group_list, loss_fn, hgq, args.weight_decay, kernels)
         diag_steps = set(range(min(10, total_steps))) | {
-            s_ for s_ in (steps_per_epoch, 5 * steps_per_epoch, total_steps - 1) if s_ < total_steps}
+            s for s in (steps_per_epoch, 5 * steps_per_epoch, total_steps - 1) if s < total_steps}
 
     @tf.function
     def eval_batch(x, y):
+        """(summed loss, number correct, class probabilities) of one batch."""
         logits = model(x, training=False)
         if binary:
-            l = tf.nn.sigmoid_cross_entropy_with_logits(tf.cast(y, tf.float32), logits[:, 0])
+            losses = tf.nn.sigmoid_cross_entropy_with_logits(tf.cast(y, tf.float32), logits[:, 0])
             acc = tf.cast(tf.equal(tf.cast(logits[:, 0] > 0, tf.int64), y), tf.float32)
-            p1 = tf.nn.sigmoid(logits)
-            return tf.reduce_sum(l), tf.reduce_sum(acc), tf.concat([1.0 - p1, p1], axis=1)
-        l = tf.keras.losses.sparse_categorical_crossentropy(y, logits, from_logits=True)
+            prob_signal = tf.nn.sigmoid(logits)
+            # two-column probabilities so that auc_scores treats both tasks alike
+            return (tf.reduce_sum(losses), tf.reduce_sum(acc),
+                    tf.concat([1.0 - prob_signal, prob_signal], axis=1))
+        losses = tf.keras.losses.sparse_categorical_crossentropy(y, logits, from_logits=True)
         acc = tf.cast(tf.equal(tf.argmax(logits, -1, output_type=tf.int64), y), tf.float32)
-        return tf.reduce_sum(l), tf.reduce_sum(acc), tf.nn.softmax(logits)
+        return tf.reduce_sum(losses), tf.reduce_sum(acc), tf.nn.softmax(logits)
 
     def evaluate(X, Y, bs=8192, with_auc=False):
         """(loss, acc) or (loss, acc, auc_macro, auc_per_class)."""
-        ls, accs, probs = 0.0, 0.0, []
+        loss_sum, correct_sum, probs = 0.0, 0.0, []
         for i in range(0, len(X), bs):
-            l, a, p = eval_batch(tf.constant(X[i:i + bs]), tf.constant(Y[i:i + bs]))
-            ls += float(l)
-            accs += float(a)
+            batch_loss, batch_correct, batch_probs = eval_batch(tf.constant(X[i:i + bs]),
+                                                                tf.constant(Y[i:i + bs]))
+            loss_sum += float(batch_loss)
+            correct_sum += float(batch_correct)
             if with_auc:
-                probs.append(p.numpy())
+                probs.append(batch_probs.numpy())
         if not with_auc:
-            return ls / len(X), accs / len(X)
-        auc, auc_pc = auc_scores(Y, np.concatenate(probs))
-        return ls / len(X), accs / len(X), auc, auc_pc
+            return loss_sum / len(X), correct_sum / len(X)
+        auc, auc_per_class = auc_scores(Y, np.concatenate(probs))
+        return loss_sum / len(X), correct_sum / len(X), auc, auc_per_class
 
-    qlayers = [l for l in model.dense_layers if l.kernel_quantizer is not None]
+    quantized_layers = [layer for layer in model.dense_layers if layer.kernel_quantizer is not None]
 
     def codes():
-        return [l.kernel_codes() for l in qlayers]
+        """Current integer codes of every quantised kernel (for transition rates)."""
+        return [layer.kernel_codes() for layer in quantized_layers]
 
     def changed_frac(a, b):
-        return [float(tf.reduce_mean(tf.cast(tf.not_equal(x, y), tf.float32))) for x, y in zip(a, b)]
+        """Per layer: fraction of weights whose code differs between code lists a and b."""
+        return [float(tf.reduce_mean(tf.cast(tf.not_equal(old, new), tf.float32))) for old, new in zip(a, b)]
 
     def weight_stats():
-        return [{"w_rms": float(tf.sqrt(tf.reduce_mean(l.kernel ** 2))),
-                 "wq_rms": float(tf.sqrt(tf.reduce_mean(l.quantized_kernel() ** 2))),
-                 "wq_zero_frac": float(tf.reduce_mean(tf.cast(tf.equal(l.quantized_kernel(), 0.0),
+        """Per layer: RMS of the stored and quantised kernel and the fraction of zero codes."""
+        return [{"w_rms": float(tf.sqrt(tf.reduce_mean(layer.kernel ** 2))),
+                 "wq_rms": float(tf.sqrt(tf.reduce_mean(layer.quantized_kernel() ** 2))),
+                 "wq_zero_frac": float(tf.reduce_mean(tf.cast(tf.equal(layer.quantized_kernel(), 0.0),
                                                               tf.float32)))}
-                for l in model.dense_layers]
+                for layer in model.dense_layers]
 
+    # transition rates (Lee et al.): code changes per step, measured in tr_window-step windows that
+    # start at 2 %, 25 %, 50 %, 75 % and 98 % of training (codes are only read inside the windows,
+    # because reading them every step would be slow)
     tr_starts = sorted({min(total_steps - args.tr_window, max(0, int(f * total_steps)))
-                        for f in (0.02, 0.25, 0.5, 0.75, 0.98)}) if qlayers else []
+                        for f in (0.02, 0.25, 0.5, 0.75, 0.98)}) if quantized_layers else []
     tr_windows = {s: [] for s in tr_starts}
 
     init_val_loss, init_val_acc = evaluate(Xva, yva)
-    hist = {"epoch": [], "step": [], "train_loss": [], "val_loss": [], "val_acc": [], "val_auc": [],
+    history = {"epoch": [], "step": [], "train_loss": [], "val_loss": [], "val_acc": [], "val_auc": [],
             "code_change_epoch": [], "weights": [], "evals": [], "bops": [], "kernel_bits": [],
             "diag": []}
-    t0 = time.time()
+    start_time = time.time()
     step = 0
     diverged = False
     max_train_loss = 0.0
-    prev_epoch_codes = codes() if qlayers else None
+    prev_epoch_codes = codes() if quantized_layers else None
     rng = np.random.default_rng(args.seed)
     # within-epoch evaluation points (batch counts), the epoch end is always evaluated
     mid_eval_steps = {round(j * steps_per_epoch / args.evals_per_epoch)
@@ -353,62 +403,64 @@ def main(argv=None):
             refresh_epoch_scales(model)
         perm = rng.permutation(len(Xtr))
         run_loss, n_loss = 0.0, 0
-        for b in range(steps_per_epoch):
+        for batch_idx in range(steps_per_epoch):
             if step >= total_steps:
                 break
-            idx = perm[b * args.batch_size:(b + 1) * args.batch_size]
-            f_lr = tf.constant(lr_factor(step, total_steps, args.warmup_frac, args.final_lr_frac,
-                                         args.schedule), tf.float32)
+            batch_rows = perm[batch_idx * args.batch_size:(batch_idx + 1) * args.batch_size]
+            lr_scale = tf.constant(lr_factor(step, total_steps, args.warmup_frac, args.final_lr_frac,
+                                             args.schedule), tf.float32)
             in_window = [s for s in tr_starts if s <= step < s + args.tr_window]
             if in_window:
-                before = codes()
+                codes_before = codes()
             if step in diag_steps:
-                loss, rec = diag_step(tf.constant(Xtr[idx]), tf.constant(ytr[idx]), f_lr)
-                hist["diag"].append({"step": step, "epoch": epoch, "lr_factor": float(f_lr), **rec})
+                loss, diag_record = diag_step(tf.constant(Xtr[batch_rows]), tf.constant(ytr[batch_rows]),
+                                              lr_scale)
+                history["diag"].append({"step": step, "epoch": epoch, "lr_factor": float(lr_scale),
+                                        **diag_record})
             else:
-                loss = float(train_step(tf.constant(Xtr[idx]), tf.constant(ytr[idx]), f_lr))
+                loss = float(train_step(tf.constant(Xtr[batch_rows]), tf.constant(ytr[batch_rows]), lr_scale))
             if in_window:
-                tr_windows[in_window[0]].append(changed_frac(before, codes()))
+                tr_windows[in_window[0]].append(changed_frac(codes_before, codes()))
             step += 1
             if not math.isfinite(loss):
                 diverged = True
                 break
-            if b + 1 in mid_eval_steps:
-                el, ea, eu, _ = evaluate(Xva, yva, with_auc=True)
-                hist["evals"].append({"step": step, "epoch_frac": step / steps_per_epoch,
-                                      "val_loss": el, "val_acc": ea, "val_auc": eu})
+            if batch_idx + 1 in mid_eval_steps:
+                mid_loss, mid_acc, mid_auc, _ = evaluate(Xva, yva, with_auc=True)
+                history["evals"].append({"step": step, "epoch_frac": step / steps_per_epoch,
+                                         "val_loss": mid_loss, "val_acc": mid_acc, "val_auc": mid_auc})
             run_loss += loss
             n_loss += 1
             max_train_loss = max(max_train_loss, loss)
         if diverged:
             break
-        vl, va, vu, vu_pc = evaluate(Xva, yva, with_auc=True)
+        val_loss, val_acc, val_auc, val_auc_per_class = evaluate(Xva, yva, with_auc=True)
         if args.evals_per_epoch > 1:
-            hist["evals"].append({"step": step, "epoch_frac": step / steps_per_epoch,
-                                  "val_loss": vl, "val_acc": va, "val_auc": vu})
-        hist["val_auc"].append(vu)
-        hist["epoch"].append(epoch + 1)
-        hist["step"].append(step)
-        hist["train_loss"].append(run_loss / max(1, n_loss))
-        hist["val_loss"].append(vl)
-        hist["val_acc"].append(va)
-        hist["weights"].append(weight_stats())
+            history["evals"].append({"step": step, "epoch_frac": step / steps_per_epoch,
+                                     "val_loss": val_loss, "val_acc": val_acc, "val_auc": val_auc})
+        history["val_auc"].append(val_auc)
+        history["epoch"].append(epoch + 1)
+        history["step"].append(step)
+        history["train_loss"].append(run_loss / max(1, n_loss))
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(val_acc)
+        history["weights"].append(weight_stats())
         if hgq:   # as the benchmark's FreeBOPs / ResetMinMax callbacks (epoch end)
-            hist["bops"].append(model.bops())
-            hist["kernel_bits"].append([l.kernel_bits_mean() for l in model.dense_layers])
+            history["bops"].append(model.bops())
+            history["kernel_bits"].append([layer.kernel_bits_mean() for layer in model.dense_layers])
             model.reset_minmax()
-        if qlayers:
-            c = codes()
-            hist["code_change_epoch"].append(changed_frac(prev_epoch_codes, c))
-            prev_epoch_codes = c
+        if quantized_layers:
+            epoch_codes = codes()
+            history["code_change_epoch"].append(changed_frac(prev_epoch_codes, epoch_codes))
+            prev_epoch_codes = epoch_codes
         print(f"[{rid}] epoch {epoch + 1}/{n_epochs} step {step} train {run_loss / max(1, n_loss):.4f} "
-              f"val {vl:.4f} acc {va:.4f} ({time.time() - t0:.0f}s)", flush=True)
-        if not math.isfinite(vl):
+              f"val {val_loss:.4f} acc {val_acc:.4f} ({time.time() - start_time:.0f}s)", flush=True)
+        if not math.isfinite(val_loss):
             diverged = True
             break
 
-    final_val_loss = hist["val_loss"][-1] if (hist["val_loss"] and not diverged) else float("nan")
-    final_val_acc = hist["val_acc"][-1] if (hist["val_acc"] and not diverged) else float("nan")
+    final_val_loss = history["val_loss"][-1] if (history["val_loss"] and not diverged) else float("nan")
+    final_val_acc = history["val_acc"][-1] if (history["val_acc"] and not diverged) else float("nan")
     if not diverged and final_val_loss > init_val_loss:
         diverged = True  # trained to a worse state than init
     result = {
@@ -416,17 +468,18 @@ def main(argv=None):
         "steps_per_epoch": steps_per_epoch, "total_steps": total_steps, "steps_done": step,
         "init_val_loss": init_val_loss, "init_val_acc": init_val_acc,
         "final_val_loss": final_val_loss, "final_val_acc": final_val_acc,
-        "best_val_loss": min(hist["val_loss"]) if hist["val_loss"] else float("nan"),
-        "best_val_acc": max(hist["val_acc"]) if hist["val_acc"] else float("nan"),
-        "final_val_auc": hist["val_auc"][-1] if (hist["val_auc"] and not diverged) else float("nan"),
-        "final_val_auc_per_class": vu_pc if (hist["val_auc"] and not diverged) else None,
+        "best_val_loss": min(history["val_loss"]) if history["val_loss"] else float("nan"),
+        "best_val_acc": max(history["val_acc"]) if history["val_acc"] else float("nan"),
+        "final_val_auc": history["val_auc"][-1] if (history["val_auc"] and not diverged) else float("nan"),
+        # val_auc_per_class is bound whenever history["val_auc"] is non-empty (an epoch finished)
+        "final_val_auc_per_class": val_auc_per_class if (history["val_auc"] and not diverged) else None,
         "max_train_loss": max_train_loss, "diverged": diverged,
-        "final_bops": hist["bops"][-1] if hist["bops"] else None,
-        "history": hist,
+        "final_bops": history["bops"][-1] if history["bops"] else None,
+        "history": history,
         "calibration": result_calib,
-        "transition_rate": {"layers": [l.name for l in qlayers],
+        "transition_rate": {"layers": [layer.name for layer in quantized_layers],
                             "windows": {str(s): v for s, v in tr_windows.items()}},
-        "wall_time_s": time.time() - t0,
+        "wall_time_s": time.time() - start_time,
         "env": {"host": socket.gethostname(), "python": platform.python_version(),
                 "tf": tf.__version__, "threads": args.threads, "argv": sys.argv},
     }
@@ -434,51 +487,57 @@ def main(argv=None):
         _, pre = model(tf.constant(Xva[:8192]), return_hidden=True)
         result["final_stats"] = [{
             "pre_rms": float(tf.sqrt(tf.reduce_mean(z ** 2))), "pre_absmax": float(tf.reduce_max(tf.abs(z))),
-            "w_rms": float(tf.sqrt(tf.reduce_mean(l.kernel ** 2))),
-            "w_absmax": float(tf.reduce_max(tf.abs(l.kernel))),
-            "b_absmax": float(tf.reduce_max(tf.abs(l.bias))) if l.use_bias else 0.0,
+            "w_rms": float(tf.sqrt(tf.reduce_mean(layer.kernel ** 2))),
+            "w_absmax": float(tf.reduce_max(tf.abs(layer.kernel))),
+            "b_absmax": float(tf.reduce_max(tf.abs(layer.bias))) if layer.use_bias else 0.0,
+            # fraction of pre-activations at or above the top of the activation quantiser's range
             "act_clip_frac": (float(tf.reduce_mean(tf.cast(z >= model.act_qs[i].s, tf.float32)))
                               if i < len(model.act_qs) and model.act_qs[i] is not None else None),
-        } for i, (l, z) in enumerate(zip(model.dense_layers, pre))]
+        } for i, (layer, z) in enumerate(zip(model.dense_layers, pre))]
     if args.save_calib and not diverged:
         _, pre = model(tf.constant(Xva[:8192]), return_hidden=True)
-        arrs = {}
-        sub = np.random.default_rng(0)
-        for i, (l, z) in enumerate(zip(model.dense_layers, pre)):
-            k = l.kernel.numpy().ravel()
-            arrs[f"kernel_absmax_{i}"] = np.abs(k).max()
+        calib_arrays = {}
+        subsample_rng = np.random.default_rng(0)
+        for i, (layer, z) in enumerate(zip(model.dense_layers, pre)):
+            flat_kernel = layer.kernel.numpy().ravel()
+            calib_arrays[f"kernel_absmax_{i}"] = np.abs(flat_kernel).max()
             # keep files small at large width: a fixed random subsample is enough for the MSE fit
-            arrs[f"kernel_{i}"] = k if k.size <= 1_000_000 else sub.choice(k, 1_000_000, replace=False)
-            arrs[f"bias_{i}"] = l.bias.numpy()
+            calib_arrays[f"kernel_{i}"] = (flat_kernel if flat_kernel.size <= 1_000_000
+                                           else subsample_rng.choice(flat_kernel, 1_000_000, replace=False))
+            calib_arrays[f"bias_{i}"] = layer.bias.numpy()
             if i < len(pre) - 1:
-                a_ = np.maximum(z.numpy(), 0).ravel()
-                arrs[f"acts_{i}"] = a_ if a_.size <= 1_000_000 else sub.choice(a_, 1_000_000, replace=False)
+                post_relu = np.maximum(z.numpy(), 0).ravel()
+                calib_arrays[f"acts_{i}"] = (post_relu if post_relu.size <= 1_000_000
+                                             else subsample_rng.choice(post_relu, 1_000_000, replace=False))
         os.makedirs(os.path.dirname(os.path.abspath(args.save_calib)), exist_ok=True)
-        np.savez(args.save_calib, **arrs)
+        np.savez(args.save_calib, **calib_arrays)
         result["calib_saved"] = args.save_calib
     if args.save_model and not diverged:
-        mpath = (os.path.join(out_dir, "models", rid + ".h5") if args.save_model == "auto"
-                 else args.save_model)
+        model_path = (os.path.join(out_dir, "models", rid + ".h5") if args.save_model == "auto"
+                      else args.save_model)
         try:
-            os.makedirs(os.path.dirname(os.path.abspath(mpath)), exist_ok=True)
+            os.makedirs(os.path.dirname(os.path.abspath(model_path)), exist_ok=True)
         except FileExistsError:       # EOS can report a concurrent mkdir this way
             pass
-        (model.inner if hgq else model).save_weights(mpath)
-        result["model_saved"] = os.path.abspath(mpath)
+        # HGQ: save the inner functional model, whose weight names hls_export reloads
+        (model.inner if hgq else model).save_weights(model_path)
+        result["model_saved"] = os.path.abspath(model_path)
     if args.eval_test and not diverged:
         (result["test_loss"], result["test_acc"], result["test_auc"],
-         result["test_auc_per_class"]) = evaluate(d["X_test"], d["y_test"], with_auc=True)
+         result["test_auc_per_class"]) = evaluate(data["X_test"], data["y_test"], with_auc=True)
 
     try:
         os.makedirs(out_dir, exist_ok=True)
     except FileExistsError:           # EOS can report a concurrent mkdir this way
         pass
-    tmp = out_path + f".tmp{os.getpid()}"
-    with open(tmp, "w") as f:
-        json.dump(result, f, allow_nan=True)
-    os.replace(tmp, out_path)
+    # write to a per-process temp file, then rename: readers (and the skip-if-exists check of a
+    # concurrent job) never see a half-written JSON
+    tmp_path = out_path + f".tmp{os.getpid()}"
+    with open(tmp_path, "w") as fh:
+        json.dump(result, fh, allow_nan=True)
+    os.replace(tmp_path, out_path)
     print(f"wrote {out_path}  final val loss {final_val_loss:.4f} acc {final_val_acc:.4f} "
-          f"diverged={diverged} ({time.time() - t0:.0f}s)")
+          f"diverged={diverged} ({time.time() - start_time:.0f}s)")
     return out_path
 
 

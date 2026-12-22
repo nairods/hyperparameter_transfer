@@ -1,7 +1,18 @@
 """Q1: transfer of the learning rate from FP32 to quantised (QAT) networks at fixed width.
 
-Combines several sweeps (FP32 rows are reused as the baseline for every scale_mode).
-python -m analysis.precision --sweeps phase1_fp32,phase2_fixed,phase3_precision --widths 64,512
+Question: if eta* is tuned on the FP32 network, how far is it from the optimum of the same network
+trained with QKeras QAT (fixed8/6/4/2, ternary, binary), and how much loss does reusing it cost?
+
+Combines several sweeps (default phase1_fp32, phase2_fixed, phase3_precision; widths 64 and 512). The FP32
+rows are reused as the baseline for every quantiser scale_mode.
+
+Outputs (plots/<tag>/, default plots/q1/):
+  precision_transfer.csv        per (arm, width, scale_mode, precision): eta*, eta*/eta*(FP32), best loss,
+                                loss at the FP32 eta*, degradation (see fp32_transfer)
+  curves_D<width>_<mode>.png    val loss vs eta0, one curve per precision, one panel per arm
+  eta_ratio_vs_precision.png    eta*(precision) / eta*(FP32) per arm and width
+
+Run: python -m analysis.precision --sweeps phase1_fp32,phase2_fixed,phase3_precision --widths 64,512
 """
 import argparse
 import math
@@ -14,39 +25,48 @@ from .analyze import PROJECT_DIR, collect, optimum_table
 
 
 def load(sweeps, widths, arms):
+    """Runs of `sweeps` restricted to `widths` and `arms`; FP32 rows copied once per quantised scale_mode."""
     df = pd.concat([collect(s) for s in sweeps], ignore_index=True)
     df = df[df["width"].isin(widths) & df["arm"].isin(arms)]
-    fp = df[df["precision"] == "fp32"]
-    q = df[df["precision"] != "fp32"]
-    parts = [q]
-    for mode in sorted(q["scale_mode"].unique()):
-        parts.append(fp.assign(scale_mode=mode))
+    fp32_runs = df[df["precision"] == "fp32"]
+    quant_runs = df[df["precision"] != "fp32"]
+    parts = [quant_runs]
+    # the FP32 baseline has no scale mode: copy it into every scale_mode group so groupbys find it
+    for mode in sorted(quant_runs["scale_mode"].unique()):
+        parts.append(fp32_runs.assign(scale_mode=mode))
     return pd.concat(parts, ignore_index=True)
 
 
 def fp32_transfer(df, opt):
-    """Loss when using the FP32 eta* (nearest grid point) in each precision, minus that precision's best."""
+    """Loss when using the FP32 eta* (nearest grid point) in each precision, minus that precision's best.
+
+    Returns one row per (arm, width, scale_mode, precision) with columns eta_star, eta_ratio_vs_fp32,
+    loss_best (best seed-mean grid loss), loss_at_fp32_eta and degradation = loss_at_fp32_eta - loss_best.
+    """
     rows = []
-    for (arm, width, mode), g in df.groupby(["arm", "width", "scale_mode"]):
-        base = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) &
-                   (opt.precision == "fp32")]
-        if base.empty:
+    for (arm, width, mode), group in df.groupby(["arm", "width", "scale_mode"]):
+        fp32_optimum = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) &
+                           (opt.precision == "fp32")]
+        if fp32_optimum.empty:
             continue
-        eta_fp = base["eta_star"].iloc[0]
-        for prec, gp in g.groupby("precision"):
-            m = gp.groupby("eta0")["final_val_loss"].mean()
-            j = np.argmin(np.abs(np.log2(m.index.values) - math.log2(eta_fp)))
-            o = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) &
-                    (opt.precision == prec)]
+        eta_fp32 = fp32_optimum["eta_star"].iloc[0]
+        for prec, prec_runs in group.groupby("precision"):
+            mean_loss = prec_runs.groupby("eta0")["final_val_loss"].mean()   # indexed by eta0
+            nearest = np.argmin(np.abs(np.log2(mean_loss.index.values) - math.log2(eta_fp32)))
+            optimum = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) &
+                          (opt.precision == prec)]
             rows.append({"arm": arm, "width": width, "scale_mode": mode, "precision": prec,
-                         "eta_star": o["eta_star"].iloc[0] if len(o) else np.nan,
-                         "eta_ratio_vs_fp32": (o["eta_star"].iloc[0] / eta_fp) if len(o) else np.nan,
-                         "loss_best": np.nanmin(m.values), "loss_at_fp32_eta": m.values[j],
-                         "degradation": m.values[j] - np.nanmin(m.values)})
+                         "eta_star": optimum["eta_star"].iloc[0] if len(optimum) else np.nan,
+                         "eta_ratio_vs_fp32": ((optimum["eta_star"].iloc[0] / eta_fp32) if len(optimum)
+                                               else np.nan),
+                         "loss_best": np.nanmin(mean_loss.values),
+                         "loss_at_fp32_eta": mean_loss.values[nearest],
+                         "degradation": mean_loss.values[nearest] - np.nanmin(mean_loss.values)})
     return pd.DataFrame(rows)
 
 
 def plot(df, opt, width, mode, out):
+    """LR curves at one width and scale mode: one panel per arm, one curve per precision; saved to `out`."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -58,19 +78,21 @@ def plot(df, opt, width, mode, out):
     colors = style.precision_colors(precs)
     fig, axes = plt.subplots(1, len(arms), figsize=(3.8 * len(arms), 3.5), squeeze=False)
     for ax, arm in zip(axes[0], arms):
-        sa = sub[sub.arm == arm]
-        lo = sa["final_val_loss"].min()
-        for p in precs:
-            s = sa[sa.precision == p].groupby("eta0")["final_val_loss"].agg(["mean", "min", "max"])
-            if s.empty:
+        arm_runs = sub[sub.arm == arm]
+        lowest_loss = arm_runs["final_val_loss"].min()
+        for prec in precs:
+            stats = (arm_runs[arm_runs.precision == prec].groupby("eta0")["final_val_loss"]
+                     .agg(["mean", "min", "max"]))
+            if stats.empty:
                 continue
-            ax.plot(s.index, s["mean"], marker="o", ms=3.5, color=colors[p], label=p)
-            ax.fill_between(s.index, s["min"], s["max"], color=colors[p], alpha=0.12, lw=0)
-            o = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) & (opt.precision == p)]
-            if len(o) and np.isfinite(o.eta_star.iloc[0]):
-                ax.axvline(o.eta_star.iloc[0], color=colors[p], lw=0.8, ls=":")
+            ax.plot(stats.index, stats["mean"], marker="o", ms=3.5, color=colors[prec], label=prec)
+            ax.fill_between(stats.index, stats["min"], stats["max"], color=colors[prec], alpha=0.12, lw=0)
+            optimum = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode)
+                          & (opt.precision == prec)]
+            if len(optimum) and np.isfinite(optimum.eta_star.iloc[0]):
+                ax.axvline(optimum.eta_star.iloc[0], color=colors[prec], lw=0.8, ls=":")
         ax.set_xscale("log", base=2)
-        ax.set_ylim(lo - 0.005, lo + 0.2)
+        ax.set_ylim(lowest_loss - 0.005, lowest_loss + 0.2)
         ax.set_title(style.ARM_LABEL[arm])
         ax.set_xlabel(r"base learning rate $\eta_0$")
     axes[0, 0].set_ylabel("final val loss")
@@ -83,6 +105,7 @@ def plot(df, opt, width, mode, out):
 
 
 def plot_ratio(tab, out):
+    """eta*(precision) / eta*(FP32) vs precision (one panel per scale mode) from fp32_transfer's table."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -92,17 +115,16 @@ def plot_ratio(tab, out):
     modes = sorted(tab.scale_mode.unique())
     fig, axes = plt.subplots(1, len(modes), figsize=(5 * len(modes), 3.6), sharey=True, squeeze=False)
     for ax, mode in zip(axes[0], modes):
-        i = 0
         for arm in style.ARM_ORDER:
+            # line style distinguishes the widths (up to three)
             for width, ls in zip(sorted(tab.width.unique()), ["-", "--", ":"]):
-                t = tab[(tab.arm == arm) & (tab.width == width) & (tab.scale_mode == mode)]
-                if t.empty:
+                rows = tab[(tab.arm == arm) & (tab.width == width) & (tab.scale_mode == mode)]
+                if rows.empty:
                     continue
-                t = t.set_index("precision").reindex(precs)
-                ax.plot(range(len(precs)), t["eta_ratio_vs_fp32"], marker="o", ls=ls,
+                rows = rows.set_index("precision").reindex(precs)
+                ax.plot(range(len(precs)), rows["eta_ratio_vs_fp32"], marker="o", ls=ls,
                         color=style.CATEGORICAL[style.ARM_ORDER.index(arm)],
                         label=f"{style.ARM_LABEL[arm]}, D={width}")
-            i += 1
         ax.axhline(1.0, color="#52514e", lw=0.8)
         ax.set_yscale("log", base=2)
         ax.set_xticks(range(len(precs)), precs, rotation=30)
@@ -116,24 +138,24 @@ def plot_ratio(tab, out):
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("--sweeps", default="phase1_fp32,phase2_fixed,phase3_precision")
-    p.add_argument("--widths", default="64,512")
-    p.add_argument("--arms", default="sp,mup,umup")
-    p.add_argument("--tag", default="q1")
-    a = p.parse_args()
-    widths = [int(w) for w in a.widths.split(",")]
-    df = load(a.sweeps.split(","), widths, a.arms.split(","))
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sweeps", default="phase1_fp32,phase2_fixed,phase3_precision")
+    parser.add_argument("--widths", default="64,512")
+    parser.add_argument("--arms", default="sp,mup,umup")
+    parser.add_argument("--tag", default="q1")
+    args = parser.parse_args()
+    widths = [int(w) for w in args.widths.split(",")]
+    df = load(args.sweeps.split(","), widths, args.arms.split(","))
     opt = optimum_table(df, ["arm", "width", "scale_mode", "precision"])
     tab = fp32_transfer(df, opt)
-    out_dir = os.path.join(PROJECT_DIR, "plots", a.tag)
+    out_dir = os.path.join(PROJECT_DIR, "plots", args.tag)
     os.makedirs(out_dir, exist_ok=True)
     tab.to_csv(os.path.join(out_dir, "precision_transfer.csv"), index=False)
     with pd.option_context("display.width", 200):
         print(tab.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
-    for w in widths:
+    for width in widths:
         for mode in sorted(df.scale_mode.unique()):
-            plot(df, opt, w, mode, os.path.join(out_dir, f"curves_D{w}_{mode}.png"))
+            plot(df, opt, width, mode, os.path.join(out_dir, f"curves_D{width}_{mode}.png"))
     plot_ratio(tab, os.path.join(out_dir, "eta_ratio_vs_precision.png"))
 
 

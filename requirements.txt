@@ -8,3 +8,7 @@ scikit-learn==1.2.2
 pandas==2.3.3
 matplotlib==3.10.8
 pytest
+# side project (HGQ arm) and study 6 (Python-vs-HLS); versions used for all results
+HGQ==0.2.6
+hls4ml==1.2.0
+# optional: torch, only to regenerate the BitNet reference outputs (tests/make_bitnet_ref.py)

@@ -17,6 +17,16 @@ level (ln 5). BOPs assumptions: network inputs 16 bit for fixed-point / ternary 
 precision's activation quantiser (fixedN: N bits; ternary / binary / BitNet: 8 bits); ternary
 weights count 2 bits; HGQ uses its measured final_bops.
 
+Reads the raw run JSONs of SOURCES from the first of RESULT_ROOTS that has them (no CSV fallback:
+the per-epoch history is needed), cached as results/_cache/fair_<sweep>.pkl. Only the standard
+benchmark MLP is used (depth 3, 15 epochs, no norm / weight decay, v2 readout), widths >= 32.
+
+Writes plots/fair_compare/:
+  tuning_budget.csv, tuning_budget_table.csv, tuning_budget_D<target>.png    (A)
+  per_width.csv, bops_budget_table.csv, bops_pareto.png                      (B)
+  time_to_threshold.csv, compute_envelope.png                                (C)
+  summary.json                                                               headline numbers of A-C
+
 python -m analysis.fair_compare [--targets 256,1024,2048] [--reps 400]
 """
 import argparse
@@ -33,13 +43,15 @@ PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULT_ROOTS = [os.path.join(PROJECT_DIR, "results"),
                 "/eos/home-d/dsloot/hyperparameter_transfer/results",
                 "/eos/home-d/dsloot/hpt_side/results"]
+# sweeps re-analysed (raw JSONs needed)
 SOURCES = ["v2_phase1_fp32", "std_fp32", "v2_phase2_fixed", "v2_phase3_precision", "v2_phase4_extreme",
            "hgqbit_bitnet", "hgqbit_hgq"]
-CACHE_V = 1
-CHANCE = math.log(5.0)
+CACHE_V = 1                 # bump when run_row() output changes
+CHANCE = math.log(5.0)      # cross-entropy of a uniform guess over the 5 jet classes
 ARMS = ["std_lecun", "std_glorot", "std_torch", "sp", "sp_sqrtD", "mup", "umup"]
 ARM_COLOR = dict(zip(["sp", "sp_sqrtD", "mup", "umup", "std_lecun", "std_glorot", "std_torch"],
                      style.CATEGORICAL))
+# precision settings (see setting_label), in plotting order
 SETTINGS = ["fp32", "fixed8_latent", "fixed8_auto", "fixed4_latent", "fixed4_auto", "ternary_latent",
             "ternary_auto", "binary_latent", "binary_auto", "bitnet_bin", "bitnet_tern",
             "hgq_b3e-06_wexp2", "hgq_b3e-07"]
@@ -50,24 +62,28 @@ OUT = os.path.join(PROJECT_DIR, "plots", "fair_compare")
 # ---------------------------------------------------------------- loading
 
 def find_dir(sweep):
+    """Raw-result directory of `sweep` in the first RESULT_ROOTS entry that has it, else None."""
     for root in RESULT_ROOTS:
-        d = os.path.join(root, sweep)
-        if os.path.isdir(d):
-            return d
+        sweep_dir = os.path.join(root, sweep)
+        if os.path.isdir(sweep_dir):
+            return sweep_dir
     return None
 
 
 def setting_label(c):
-    p = c["precision"]
-    if p == "fp32" or p.startswith("bitnet"):
-        return p
-    if p == "hgq":
-        e = c.get("hgq_beta_exp", 0.0) or 0.0
-        return f"hgq_b{c.get('hgq_beta', 3e-6):.0e}" + (f"_wexp{e:g}" if e else "")
-    return f"{p}_{c['scale_mode']}"
+    """Precision setting of a run config: "fp32", "bitnet_*", "<fixedN|ternary|binary>_<scale_mode>",
+    or "hgq_b<beta>[_wexp<exponent>]" for HGQ (beta scaled as (d_base/D)^exponent)."""
+    prec = c["precision"]
+    if prec == "fp32" or prec.startswith("bitnet"):
+        return prec
+    if prec == "hgq":
+        beta_exp = c.get("hgq_beta_exp", 0.0) or 0.0
+        return f"hgq_b{c.get('hgq_beta', 3e-6):.0e}" + (f"_wexp{beta_exp:g}" if beta_exp else "")
+    return f"{prec}_{c['scale_mode']}"
 
 
 def _w_bits(kq, precision):
+    """Weight bits of a layer from its kernel-quantiser description `kq` (32 if unquantised)."""
     if precision.startswith("bitnet"):
         return 1 if precision.startswith("bitnet_bin") else 2
     if not kq:
@@ -76,6 +92,7 @@ def _w_bits(kq, precision):
 
 
 def _a_bits(precision, first):
+    """Bits of a layer's input activations; `first` = the input layer (it sees the network inputs)."""
     if precision == "fp32":
         return 32
     if precision.startswith("bitnet"):
@@ -88,59 +105,70 @@ def _a_bits(precision, first):
 
 
 def run_row(r, sweep):
-    c = r["config"]
-    if (c.get("arch", "mlp") != "mlp" or c.get("depth", 3) != 3 or c.get("epochs") != 15
-            or c.get("max_steps") or c.get("task", "multiclass") != "multiclass" or c.get("hidden_dims")
-            or c.get("norm", "none") != "none" or c.get("weight_decay", 0) or c.get("mup_readout", "base") != "base"):
+    """One table row for run JSON `r`, or None if the run is not the standard benchmark MLP.
+
+    Keys: sweep, setting, arm, width, eta0, seed, loss (final val loss; diverged / NaN and anything
+    above chance are set to CHANCE), auc, wall (s), params, bops, samples_per_epoch, hist (per-epoch
+    val loss, clipped at CHANCE the same way).
+    """
+    cfg = r["config"]
+    if (cfg.get("arch", "mlp") != "mlp" or cfg.get("depth", 3) != 3 or cfg.get("epochs") != 15
+            or cfg.get("max_steps") or cfg.get("task", "multiclass") != "multiclass" or cfg.get("hidden_dims")
+            or cfg.get("norm", "none") != "none" or cfg.get("weight_decay", 0)
+            or cfg.get("mup_readout", "base") != "base"):
         return None
-    p = c["precision"]
+    prec = cfg["precision"]
     layers = r["layers"]
-    params = sum(l["fan_in"] * l["fan_out"] + l["fan_out"] for l in layers)
-    if p == "hgq":
-        bops = r.get("final_bops", np.nan)
+    params = sum(layer["fan_in"] * layer["fan_out"] + layer["fan_out"] for layer in layers)
+    if prec == "hgq":
+        bops = r.get("final_bops", np.nan)   # HGQ learns per-weight bit widths: use its own count
     else:
         bops = 0.0
-        for i, l in enumerate(layers):
-            bw = _w_bits(l.get("kernel_quantizer"), p)
-            bops += l["fan_in"] * l["fan_out"] * (bw if bw else np.nan) * _a_bits(p, i == 0)
+        for i, layer in enumerate(layers):
+            w_bits = _w_bits(layer.get("kernel_quantizer"), prec)
+            bops += (layer["fan_in"] * layer["fan_out"] * (w_bits if w_bits else np.nan)
+                     * _a_bits(prec, i == 0))
     loss = r.get("final_val_loss")
     if loss is None or not np.isfinite(loss) or r.get("diverged"):
         loss = CHANCE
     hist = [min(v, CHANCE) if v is not None and np.isfinite(v) else CHANCE
             for v in r.get("history", {}).get("val_loss", [])]
-    return {"sweep": sweep, "setting": setting_label(c), "arm": c["arm"], "width": c["width"],
-            "eta0": float(c["eta0"]), "seed": c["seed"], "loss": min(loss, CHANCE),
+    return {"sweep": sweep, "setting": setting_label(cfg), "arm": cfg["arm"], "width": cfg["width"],
+            "eta0": float(cfg["eta0"]), "seed": cfg["seed"], "loss": min(loss, CHANCE),
             "auc": r.get("final_val_auc", np.nan), "wall": r.get("wall_time_s", np.nan),
-            "params": params, "bops": bops, "samples_per_epoch": r["steps_per_epoch"] * c["batch_size"],
+            "params": params, "bops": bops, "samples_per_epoch": r["steps_per_epoch"] * cfg["batch_size"],
             "hist": hist}
 
 
 def load_sweep(sweep):
-    d = find_dir(sweep)
-    if d is None:
+    """run_row() table of one sweep; the pickle cache is reused while newer than the raw directory and
+    written with the same CACHE_V from the same source directory."""
+    sweep_dir = find_dir(sweep)
+    if sweep_dir is None:
         print(f"  {sweep}: no raw results found, skipped")
         return pd.DataFrame()
     cache = os.path.join(PROJECT_DIR, "results", "_cache", f"fair_{sweep}.pkl")
-    if os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(d):
+    if os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(sweep_dir):
         df = pd.read_pickle(cache)
-        if df.attrs.get("v") == CACHE_V and df.attrs.get("src") == d:
+        if df.attrs.get("v") == CACHE_V and df.attrs.get("src") == sweep_dir:
             return df
     rows = []
-    for f in os.listdir(d):
-        if f.endswith(".json"):
-            with open(os.path.join(d, f)) as fh:
+    for fname in os.listdir(sweep_dir):
+        if fname.endswith(".json"):
+            with open(os.path.join(sweep_dir, fname)) as fh:
                 row = run_row(json.load(fh), sweep)
             if row is not None:
                 rows.append(row)
     df = pd.DataFrame(rows)
-    df.attrs.update(v=CACHE_V, src=d)
+    df.attrs.update(v=CACHE_V, src=sweep_dir)
     os.makedirs(os.path.dirname(cache), exist_ok=True)
     df.to_pickle(cache)
-    print(f"  {sweep}: {len(df)} runs from {d}")
+    print(f"  {sweep}: {len(df)} runs from {sweep_dir}")
     return df
 
 
 def load_all():
+    """All SOURCES runs with width >= 32, restricted to SETTINGS and ARMS."""
     df = pd.concat([load_sweep(s) for s in SOURCES], ignore_index=True)
     df = df[df.width >= 32]
     return df[df.setting.isin(SETTINGS) & df.arm.isin(ARMS)].reset_index(drop=True)
@@ -155,181 +183,213 @@ def lr_tables(df):
     # cost of a run: median wall time over all runs of the setting at that width (all arms do the
     # same FLOPs; measured per-run times mostly reflect which condor node a run landed on)
     wall_ref = df.groupby(["setting", "width"])["wall"].median().to_dict()
-    for key, g in df.groupby(["setting", "arm", "width"]):
-        s0 = g[g.seed == 0].groupby("eta0")
-        ev = g[g.seed != 0].groupby("eta0")
-        t = pd.DataFrame({"l0": s0["loss"].mean()})
-        if t.empty:
+    for key, runs in df.groupby(["setting", "arm", "width"]):
+        # selection-bias control: choose on seed 0 (l0), score on the mean of the other seeds (lev)
+        seed0 = runs[runs.seed == 0].groupby("eta0")
+        other_seeds = runs[runs.seed != 0].groupby("eta0")
+        table = pd.DataFrame({"l0": seed0["loss"].mean()})
+        if table.empty:
             continue
-        t["lev"] = ev["loss"].mean().reindex(t.index)
-        t["fallback"] = t["lev"].isna()
-        t["lev"] = t["lev"].fillna(t["l0"])
-        t["wall"] = wall_ref[(key[0], key[2])]    # same cost for every arm / LR at this width
-        t["bops"] = g.groupby("eta0")["bops"].mean().reindex(t.index)
-        t["params"] = g["params"].iloc[0]
-        t["samples_per_epoch"] = g["samples_per_epoch"].iloc[0]
+        table["lev"] = other_seeds["loss"].mean().reindex(table.index)
+        table["fallback"] = table["lev"].isna()    # LR run with seed 0 only: scored on seed 0
+        table["lev"] = table["lev"].fillna(table["l0"])
+        table["wall"] = wall_ref[(key[0], key[2])]    # same cost for every arm / LR at this width
+        table["bops"] = runs.groupby("eta0")["bops"].mean().reindex(table.index)
+        table["params"] = runs["params"].iloc[0]
+        table["samples_per_epoch"] = runs["samples_per_epoch"].iloc[0]
         hists = {}
-        for eta in t.index:
-            sel = g[(g.eta0 == eta) & (g.seed != 0)]
+        for eta in table.index:
+            sel = runs[(runs.eta0 == eta) & (runs.seed != 0)]
             if sel.empty:
-                sel = g[(g.eta0 == eta) & (g.seed == 0)]
-            hh = [h for h in sel["hist"] if len(h)]
-            hists[eta] = np.mean(np.array(hh), axis=0) if hh else np.array([])
-        t["hist"] = pd.Series(hists)
-        out[key] = t.sort_index()
+                sel = runs[(runs.eta0 == eta) & (runs.seed == 0)]
+            histories = [h for h in sel["hist"] if len(h)]
+            hists[eta] = np.mean(np.array(histories), axis=0) if histories else np.array([])
+        table["hist"] = pd.Series(hists)
+        out[key] = table.sort_index()
     return out
 
 
 def nearest(t, eta):
+    """Grid LR of table `t` (index = eta0) closest to `eta` in log2."""
     i = np.argmin(np.abs(np.log2(t.index.values) - math.log2(eta)))
     return t.index.values[i]
 
 
 def tuned_eta(t):
+    """LR chosen by tuning on table `t`: the argmin of the seed-0 loss."""
     return t["l0"].idxmin()
 
 
 # ---------------------------------------------------------------- A. tuning budget
 
 def simulate(tabs, setting, arm, target, tune_w, ks, reps, rng):
-    """Random search with k LRs at tune_w (seed 0), scored at target. Rows: k, cost (s), loss."""
-    tt, tw = tabs.get((setting, arm, target)), tabs.get((setting, arm, tune_w))
-    if tt is None or tw is None:
+    """Random search with k LRs at tune_w (seed 0), scored at target. Rows: k, cost (s), loss.
+
+    Each of `reps` repetitions draws k distinct LRs of the tune_w grid without replacement, keeps the
+    one with the lowest seed-0 loss and scores it at the nearest target-grid LR (held-out seeds).
+    Returned per k: mean cost, mean loss and the 90% quantile of the loss over repetitions.
+    """
+    target_table, tune_table = tabs.get((setting, arm, target)), tabs.get((setting, arm, tune_w))
+    if target_table is None or tune_table is None:
         return []
-    etas, l0, wall = tw.index.values, tw["l0"].values, tw["wall"].values
+    etas, l0, wall = tune_table.index.values, tune_table["l0"].values, tune_table["wall"].values
     # target loss / wall at the nearest target-grid LR, for every tuning-grid LR
-    near = [nearest(tt, e) for e in etas]
-    lt = tt.loc[near, "lev"].values
-    wt = tt.loc[near, "wall"].values
+    nearest_target_etas = [nearest(target_table, e) for e in etas]
+    target_loss = target_table.loc[nearest_target_etas, "lev"].values
+    target_wall = target_table.loc[nearest_target_etas, "wall"].values
     rows = []
-    n = len(etas)
+    n_etas = len(etas)
     for k in ks:
-        if k > n:
+        if k > n_etas:
             continue
-        idx = np.argsort(rng.random((reps, n)), axis=1)[:, :k]
-        best = idx[np.arange(reps), np.argmin(l0[idx], axis=1)]
-        cost = wall[idx].sum(axis=1)
+        # k random grid indices per repetition (first k of a random permutation)
+        sampled = np.argsort(rng.random((reps, n_etas)), axis=1)[:, :k]
+        best = sampled[np.arange(reps), np.argmin(l0[sampled], axis=1)]
+        cost = wall[sampled].sum(axis=1)
         if tune_w != target:   # proxy tuning: plus one run at the target width (else the best
-            cost = cost + wt[best]   # tuning run already is the final model)
-        rows.append({"k": k, "cost_s": cost.mean(), "loss": lt[best].mean(),
-                     "loss_q90": np.quantile(lt[best], 0.9)})
+            cost = cost + target_wall[best]   # tuning run already is the final model)
+        rows.append({"k": k, "cost_s": cost.mean(), "loss": target_loss[best].mean(),
+                     "loss_q90": np.quantile(target_loss[best], 0.9)})
     return rows
 
 
 def tuning_budget(tabs, targets, reps, seed=0):
+    """simulate() for every setting, arm, target width and strategy (tune@D, tune@64, tune@32), plus
+    the untuned baseline eta = DEFAULT_ETA (k = 0; not for u-muP, whose LR scale differs).
+    Columns: setting, arm, target, strategy, k, cost_s, loss, loss_q90."""
     rng = np.random.default_rng(seed)
     ks = [1, 2, 3, 4, 6, 8, 12, 16, 25]
     rows = []
     for setting in SETTINGS:
         for arm in ARMS:
             for D in targets:
-                for strat, tw in (("tune@D", D), ("tune@64", 64), ("tune@32", 32)):
-                    for r in simulate(tabs, setting, arm, D, tw, ks, reps, rng):
-                        rows.append({"setting": setting, "arm": arm, "target": D, "strategy": strat, **r})
-                tt = tabs.get((setting, arm, D))
-                if tt is not None and arm != "umup":
-                    e = nearest(tt, DEFAULT_ETA)
+                for strategy, tune_width in (("tune@D", D), ("tune@64", 64), ("tune@32", 32)):
+                    for result in simulate(tabs, setting, arm, D, tune_width, ks, reps, rng):
+                        rows.append({"setting": setting, "arm": arm, "target": D, "strategy": strategy,
+                                     **result})
+                target_table = tabs.get((setting, arm, D))
+                if target_table is not None and arm != "umup":
+                    eta_default = nearest(target_table, DEFAULT_ETA)
                     rows.append({"setting": setting, "arm": arm, "target": D, "strategy": "eta=1e-3",
-                                 "k": 0, "cost_s": tt.loc[e, "wall"], "loss": tt.loc[e, "lev"],
-                                 "loss_q90": tt.loc[e, "lev"]})
+                                 "k": 0, "cost_s": target_table.loc[eta_default, "wall"],
+                                 "loss": target_table.loc[eta_default, "lev"],
+                                 "loss_q90": target_table.loc[eta_default, "lev"]})
     return pd.DataFrame(rows)
 
 
 def budget_table(tb, mults=(1, 2, 4, 8, 16, 32)):
     """Best mean loss reachable with cost <= m x (mean cost of one target-width run in the setting)."""
     rows = []
-    for (setting, D), g in tb.groupby(["setting", "target"]):
-        unit = g[(g.strategy == "tune@D") & (g.k == 1)]["cost_s"].mean()
+    for (setting, D), target_rows in tb.groupby(["setting", "target"]):
+        # cost unit: one training run at the target width (= tune@D with k = 1), averaged over arms
+        unit = target_rows[(target_rows.strategy == "tune@D") & (target_rows.k == 1)]["cost_s"].mean()
         if not np.isfinite(unit):
             continue
-        for arm, ga in g.groupby("arm"):
+        for arm, arm_rows in target_rows.groupby("arm"):
             for m in mults:
-                ok = ga[ga.cost_s <= m * unit]
-                if ok.empty:
+                affordable = arm_rows[arm_rows.cost_s <= m * unit]
+                if affordable.empty:
                     continue
-                b = ok.loc[ok.loss.idxmin()]
+                best = affordable.loc[affordable.loss.idxmin()]
                 rows.append({"setting": setting, "target": D, "arm": arm, "budget_runs": m,
-                             "loss": b.loss, "strategy": b.strategy, "k": int(b.k)})
+                             "loss": best.loss, "strategy": best.strategy, "k": int(best.k)})
     return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------- B. hardware / C. compute
 
 def per_width(tabs):
-    """Tuned and transferred (from D=64) results per (setting, arm, width)."""
+    """Tuned and transferred (from D=64) results per (setting, arm, width).
+
+    Columns: setting, arm, width, params, samples_per_epoch and, for kind in (tuned, transfer):
+    eta_<kind>, loss_<kind> (held-out seeds), bops_<kind>, hist_<kind>, wall_<kind>. The transfer
+    columns are missing / NaN when the setting has no D=64 table.
+    """
     rows = []
-    for (setting, arm, w), t in tabs.items():
+    for (setting, arm, w), table in tabs.items():
         base = tabs.get((setting, arm, 64))
-        et = tuned_eta(t)
-        rec = {"setting": setting, "arm": arm, "width": w, "params": t["params"].iloc[0],
-               "samples_per_epoch": t["samples_per_epoch"].iloc[0],
-               "eta_tuned": et, "loss_tuned": t.loc[et, "lev"], "bops_tuned": t.loc[et, "bops"],
-               "hist_tuned": t.loc[et, "hist"], "wall_tuned": t.loc[et, "wall"]}
+        eta_tuned = tuned_eta(table)
+        rec = {"setting": setting, "arm": arm, "width": w, "params": table["params"].iloc[0],
+               "samples_per_epoch": table["samples_per_epoch"].iloc[0],
+               "eta_tuned": eta_tuned, "loss_tuned": table.loc[eta_tuned, "lev"],
+               "bops_tuned": table.loc[eta_tuned, "bops"],
+               "hist_tuned": table.loc[eta_tuned, "hist"], "wall_tuned": table.loc[eta_tuned, "wall"]}
         if base is not None:
-            ex = nearest(t, tuned_eta(base))
-            rec.update(eta_transfer=ex, loss_transfer=t.loc[ex, "lev"], bops_transfer=t.loc[ex, "bops"],
-                       hist_transfer=t.loc[ex, "hist"], wall_transfer=t.loc[ex, "wall"])
+            eta_transfer = nearest(table, tuned_eta(base))
+            rec.update(eta_transfer=eta_transfer, loss_transfer=table.loc[eta_transfer, "lev"],
+                       bops_transfer=table.loc[eta_transfer, "bops"],
+                       hist_transfer=table.loc[eta_transfer, "hist"],
+                       wall_transfer=table.loc[eta_transfer, "wall"])
         rows.append(rec)
     return pd.DataFrame(rows)
 
 
 def pareto(x, y):
     """Best y reachable with cost <= x; the front is extended flat to the largest x."""
-    o = np.argsort(x)
+    order = np.argsort(x)
     xs, ys, best = [], [], np.inf
-    for i in o:
+    for i in order:
         if y[i] < best:
             best = y[i]
             xs.append(x[i])
             ys.append(y[i])
-    if len(xs) and x[o[-1]] > xs[-1]:
-        xs.append(x[o[-1]])
+    if len(xs) and x[order[-1]] > xs[-1]:
+        xs.append(x[order[-1]])
         ys.append(ys[-1])
     return np.array(xs), np.array(ys)
 
 
 def bops_table(pw, budgets=(1e5, 1e6, 1e7, 1e8, 1e9)):
+    """Best held-out loss per arm within each BOPs budget, over all settings and widths, for the tuned
+    and the transferred LR. Columns: arm, lr (tuned / transfer), bops_budget, loss, setting, width."""
     rows = []
-    for arm, g in pw.groupby("arm"):
+    for arm, arm_rows in pw.groupby("arm"):
         for kind in ("tuned", "transfer"):
-            if f"loss_{kind}" not in g:
+            if f"loss_{kind}" not in arm_rows:
                 continue
-            gg = g.dropna(subset=[f"loss_{kind}", f"bops_{kind}"])
-            for b in budgets:
-                ok = gg[gg[f"bops_{kind}"] <= b]
-                if ok.empty:
+            valid = arm_rows.dropna(subset=[f"loss_{kind}", f"bops_{kind}"])
+            for budget in budgets:
+                affordable = valid[valid[f"bops_{kind}"] <= budget]
+                if affordable.empty:
                     continue
-                r = ok.loc[ok[f"loss_{kind}"].idxmin()]
-                rows.append({"arm": arm, "lr": kind, "bops_budget": b, "loss": r[f"loss_{kind}"],
-                             "setting": r.setting, "width": int(r.width)})
+                best = affordable.loc[affordable[f"loss_{kind}"].idxmin()]
+                rows.append({"arm": arm, "lr": kind, "bops_budget": budget, "loss": best[f"loss_{kind}"],
+                             "setting": best.setting, "width": int(best.width)})
     return pd.DataFrame(rows)
 
 
 def compute_points(pw, kind):
-    """(setting, arm, width, epoch, flops, loss) at the tuned or transferred LR."""
+    """(setting, arm, width, epoch, flops, loss) at the tuned or transferred LR.
+
+    Training FLOPs after `epoch` epochs are estimated as 6 * params * samples seen (forward + backward).
+    """
     rows = []
-    for _, r in pw.iterrows():
-        h = r.get(f"hist_{kind}")
-        if not isinstance(h, np.ndarray) or not len(h):
+    for _, row in pw.iterrows():
+        hist = row.get(f"hist_{kind}")
+        if not isinstance(hist, np.ndarray) or not len(hist):
             continue
-        for e, v in enumerate(h, start=1):
-            rows.append({"setting": r.setting, "arm": r.arm, "width": r.width, "epoch": e,
-                         "flops": 6.0 * r.params * r.samples_per_epoch * e, "loss": v})
+        for epoch, loss in enumerate(hist, start=1):
+            rows.append({"setting": row.setting, "arm": row.arm, "width": row.width, "epoch": epoch,
+                         "flops": 6.0 * row.params * row.samples_per_epoch * epoch, "loss": loss})
     return pd.DataFrame(rows)
 
 
 def threshold_table(cp_t, cp_x, pw, deltas=(0.005, 0.01, 0.02)):
+    """Fewest training FLOPs (over widths and epochs) at which each arm reaches loss <= threshold, with
+    threshold = best tuned loss of the setting (any arm / width) + delta; inf if never reached.
+    `cp_t` / `cp_x` are compute_points() at the tuned / transferred LR.
+    Columns: setting, arm, threshold, delta, flops_tuned, flops_transfer."""
     rows = []
-    for setting, g in pw.groupby("setting"):
-        best = g["loss_tuned"].min()
-        for d in deltas:
-            thr = best + d
-            for arm in g.arm.unique():
-                rec = {"setting": setting, "arm": arm, "threshold": round(thr, 4), "delta": d}
+    for setting, setting_rows in pw.groupby("setting"):
+        best = setting_rows["loss_tuned"].min()
+        for delta in deltas:
+            threshold = best + delta
+            for arm in setting_rows.arm.unique():
+                rec = {"setting": setting, "arm": arm, "threshold": round(threshold, 4), "delta": delta}
                 for kind, cp in (("tuned", cp_t), ("transfer", cp_x)):
                     if cp.empty:
                         continue
-                    sel = cp[(cp.setting == setting) & (cp.arm == arm) & (cp.loss <= thr)]
+                    sel = cp[(cp.setting == setting) & (cp.arm == arm) & (cp.loss <= threshold)]
                     rec[f"flops_{kind}"] = sel.flops.min() if len(sel) else np.inf
                 rows.append(rec)
     return pd.DataFrame(rows)
@@ -338,44 +398,48 @@ def threshold_table(cp_t, cp_x, pw, deltas=(0.005, 0.01, 0.02)):
 # ---------------------------------------------------------------- plots
 
 def _plot_settings(settings):
+    """Figure with one panel per setting (at most 4 columns); unused panels are hidden.
+    Returns (pyplot module, figure, flat array of axes)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    n = len(settings)
-    nc = min(4, n)
-    nr = math.ceil(n / nc)
-    fig, axes = plt.subplots(nr, nc, figsize=(3.4 * nc, 2.8 * nr), squeeze=False)
-    for ax in axes.ravel()[n:]:
+    n_panels = len(settings)
+    n_cols = min(4, n_panels)
+    n_rows = math.ceil(n_panels / n_cols)
+    fig, axes = plt.subplots(n_rows, n_cols, figsize=(3.4 * n_cols, 2.8 * n_rows), squeeze=False)
+    for ax in axes.ravel()[n_panels:]:
         ax.axis("off")
     return plt, fig, axes.ravel()
 
 
 def plot_tuning(tb, D, out):
-    g = tb[tb.target == D]
-    settings = [s for s in SETTINGS if s in set(g.setting)]
+    """tuning_budget_D<D>.png: held-out loss vs tuning + training cost, one panel per setting."""
+    at_target = tb[tb.target == D]
+    settings = [s for s in SETTINGS if s in set(at_target.setting)]
     if not settings:
         return
     plt, fig, axes = _plot_settings(settings)
-    ls = {"tune@D": "-", "tune@64": "--"}
-    for ax, s in zip(axes, settings):
-        gs = g[g.setting == s]
-        unit = gs[(gs.strategy == "tune@D") & (gs.k == 1)]["cost_s"].mean()
+    linestyles = {"tune@D": "-", "tune@64": "--"}
+    for ax, setting in zip(axes, settings):
+        setting_rows = at_target[at_target.setting == setting]
+        unit = setting_rows[(setting_rows.strategy == "tune@D") & (setting_rows.k == 1)]["cost_s"].mean()
         for arm in ARMS:
-            ga = gs[gs.arm == arm]
-            for strat, st in ls.items():
-                c = ga[ga.strategy == strat].sort_values("k")
-                if len(c):
-                    ax.plot(c.cost_s / unit, c.loss, ls=st, marker="o", ms=2.5, color=ARM_COLOR[arm],
-                            label=f"{style.ARM_LABEL.get(arm, arm)} {strat}")
-            d = ga[ga.strategy == "eta=1e-3"]
-            if len(d):
-                ax.plot(d.cost_s / unit, d.loss, marker="x", ms=6, ls="none", color=ARM_COLOR[arm])
+            arm_rows = setting_rows[setting_rows.arm == arm]
+            for strategy, linestyle in linestyles.items():
+                curve = arm_rows[arm_rows.strategy == strategy].sort_values("k")
+                if len(curve):
+                    ax.plot(curve.cost_s / unit, curve.loss, ls=linestyle, marker="o", ms=2.5,
+                            color=ARM_COLOR[arm], label=f"{style.ARM_LABEL.get(arm, arm)} {strategy}")
+            default_lr = arm_rows[arm_rows.strategy == "eta=1e-3"]
+            if len(default_lr):
+                ax.plot(default_lr.cost_s / unit, default_lr.loss, marker="x", ms=6, ls="none",
+                        color=ARM_COLOR[arm])
         ax.set_xscale("log", base=2)
-        ax.set_title(s)
+        ax.set_title(setting)
         ax.set_xlabel("tuning + training cost [target-width runs]")
         ax.set_ylabel("val loss (held-out seeds)")
-        lo = gs[gs.strategy != "eta=1e-3"].loss.min()
-        ax.set_ylim(lo - 0.005, lo + 0.08)
+        best_loss = setting_rows[setting_rows.strategy != "eta=1e-3"].loss.min()
+        ax.set_ylim(best_loss - 0.005, best_loss + 0.08)
     axes[0].legend(fontsize=5, loc="upper right")
     fig.suptitle(f"Tuning budget at target width D={D}: solid = tune at D, dashed = tune at D=64 and "
                  f"transfer, x = fixed eta=1e-3", fontsize=9)
@@ -386,17 +450,19 @@ def plot_tuning(tb, D, out):
 
 
 def plot_bops(pw, out):
+    """bops_pareto.png: loss vs BOPs of all models (dots) and each arm's Pareto front (steps)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True)
     for ax, kind in zip(axes, ("tuned", "transfer")):
         for arm in ARMS:
-            g = pw[pw.arm == arm].dropna(subset=[f"loss_{kind}", f"bops_{kind}"])
-            if g.empty:
+            arm_rows = pw[pw.arm == arm].dropna(subset=[f"loss_{kind}", f"bops_{kind}"])
+            if arm_rows.empty:
                 continue
-            ax.scatter(g[f"bops_{kind}"], g[f"loss_{kind}"], s=6, color=ARM_COLOR[arm], alpha=0.35)
-            x, y = pareto(g[f"bops_{kind}"].values, g[f"loss_{kind}"].values)
+            ax.scatter(arm_rows[f"bops_{kind}"], arm_rows[f"loss_{kind}"], s=6, color=ARM_COLOR[arm],
+                       alpha=0.35)
+            x, y = pareto(arm_rows[f"bops_{kind}"].values, arm_rows[f"loss_{kind}"].values)
             ax.step(x, y, where="post", color=ARM_COLOR[arm], label=style.ARM_LABEL.get(arm, arm))
         ax.set_xscale("log")
         ax.set_xlabel("BOPs")
@@ -413,25 +479,26 @@ def plot_bops(pw, out):
 
 
 def plot_compute(cp_t, cp_x, out):
+    """compute_envelope.png: best loss reachable within a FLOP budget per setting (tuned / transferred)."""
     settings = [s for s in SETTINGS if s in set(cp_t.setting)]
     if not settings:
         return
     plt, fig, axes = _plot_settings(settings)
-    for ax, s in zip(axes, settings):
-        for cp, st in ((cp_t, "-"), (cp_x, "--")):
-            g = cp[cp.setting == s]
+    for ax, setting in zip(axes, settings):
+        for cp, linestyle in ((cp_t, "-"), (cp_x, "--")):
+            setting_rows = cp[cp.setting == setting]
             for arm in ARMS:
-                ga = g[g.arm == arm]
-                if ga.empty:
+                arm_rows = setting_rows[setting_rows.arm == arm]
+                if arm_rows.empty:
                     continue
-                x, y = pareto(ga.flops.values, ga.loss.values)
-                ax.step(x, y, where="post", ls=st, color=ARM_COLOR[arm],
-                        label=style.ARM_LABEL.get(arm, arm) if st == "-" else None)
+                x, y = pareto(arm_rows.flops.values, arm_rows.loss.values)
+                ax.step(x, y, where="post", ls=linestyle, color=ARM_COLOR[arm],
+                        label=style.ARM_LABEL.get(arm, arm) if linestyle == "-" else None)
         ax.set_xscale("log")
-        ax.set_title(s)
+        ax.set_title(setting)
         ax.set_xlabel("training FLOPs")
-        lo = cp_t[cp_t.setting == s].loss.min()
-        ax.set_ylim(lo - 0.005, lo + 0.1)
+        best_loss = cp_t[cp_t.setting == setting].loss.min()
+        ax.set_ylim(best_loss - 0.005, best_loss + 0.1)
     axes[0].set_ylabel("val loss")
     axes[0].legend(fontsize=5)
     fig.suptitle("Training compute: best loss reachable within a FLOP budget (over widths and epochs); "
@@ -457,42 +524,49 @@ def main():
     df = load_all()
     print(df.groupby("setting").arm.unique())
     tabs = lr_tables(df)
-    fb = np.mean([t["fallback"].mean() for t in tabs.values()])
-    print(f"LR tables: {len(tabs)}; fraction of LR points scored on seed 0 only: {fb:.2f}")
+    fallback_frac = np.mean([t["fallback"].mean() for t in tabs.values()])
+    print(f"LR tables: {len(tabs)}; fraction of LR points scored on seed 0 only: {fallback_frac:.2f}")
     targets = [int(x) for x in a.targets.split(",")]
     summary = {}
 
-    tb = tuning_budget(tabs, targets, a.reps)
-    tb.to_csv(os.path.join(OUT, "tuning_budget.csv"), index=False)
-    bt = budget_table(tb)
-    bt.to_csv(os.path.join(OUT, "tuning_budget_table.csv"), index=False)
+    # A. tuning budget
+    tuning = tuning_budget(tabs, targets, a.reps)
+    tuning.to_csv(os.path.join(OUT, "tuning_budget.csv"), index=False)
+    budget = budget_table(tuning)
+    budget.to_csv(os.path.join(OUT, "tuning_budget_table.csv"), index=False)
     for D in targets:
-        plot_tuning(tb, D, os.path.join(OUT, f"tuning_budget_D{D}.png"))
-        p = bt[bt.target == D].pivot_table(index=["setting", "budget_runs"], columns="arm", values="loss")
-        if len(p):
-            print(f"\nA. best held-out loss within m target-width runs of compute, D={D}:\n{p.round(4)}")
-            summary[f"tuning_D{D}"] = {f"{s}|{m}": row.dropna().round(4).to_dict() for (s, m), row in p.iterrows()}
+        plot_tuning(tuning, D, os.path.join(OUT, f"tuning_budget_D{D}.png"))
+        pivot = budget[budget.target == D].pivot_table(index=["setting", "budget_runs"], columns="arm",
+                                                       values="loss")
+        if len(pivot):
+            print(f"\nA. best held-out loss within m target-width runs of compute, D={D}:\n{pivot.round(4)}")
+            summary[f"tuning_D{D}"] = {f"{s}|{m}": row.dropna().round(4).to_dict()
+                                       for (s, m), row in pivot.iterrows()}
 
-    pw = per_width(tabs)
-    pw.drop(columns=[c for c in pw.columns if c.startswith("hist")]).to_csv(
+    # B. hardware budget
+    width_results = per_width(tabs)
+    width_results.drop(columns=[c for c in width_results.columns if c.startswith("hist")]).to_csv(
         os.path.join(OUT, "per_width.csv"), index=False)
-    plot_bops(pw, os.path.join(OUT, "bops_pareto.png"))
-    bb = bops_table(pw)
-    bb.to_csv(os.path.join(OUT, "bops_budget_table.csv"), index=False)
-    p = bb.pivot_table(index=["bops_budget", "lr"], columns="arm", values="loss")
-    print(f"\nB. best held-out loss within a BOPs budget (any precision / width):\n{p.round(4)}")
-    summary["bops"] = {f"{b:.0e}|{k}": row.dropna().round(4).to_dict() for (b, k), row in p.iterrows()}
+    plot_bops(width_results, os.path.join(OUT, "bops_pareto.png"))
+    bops_budget = bops_table(width_results)
+    bops_budget.to_csv(os.path.join(OUT, "bops_budget_table.csv"), index=False)
+    pivot = bops_budget.pivot_table(index=["bops_budget", "lr"], columns="arm", values="loss")
+    print(f"\nB. best held-out loss within a BOPs budget (any precision / width):\n{pivot.round(4)}")
+    summary["bops"] = {f"{b:.0e}|{k}": row.dropna().round(4).to_dict() for (b, k), row in pivot.iterrows()}
 
-    cp_t, cp_x = compute_points(pw, "tuned"), compute_points(pw, "transfer")
-    plot_compute(cp_t, cp_x, os.path.join(OUT, "compute_envelope.png"))
-    th = threshold_table(cp_t, cp_x, pw)
-    th.to_csv(os.path.join(OUT, "time_to_threshold.csv"), index=False)
-    p = th[th.delta == 0.01].pivot_table(index="setting", columns="arm", values="flops_transfer",
-                                         dropna=False)
+    # C. training compute
+    compute_tuned = compute_points(width_results, "tuned")
+    compute_transfer = compute_points(width_results, "transfer")
+    plot_compute(compute_tuned, compute_transfer, os.path.join(OUT, "compute_envelope.png"))
+    thresholds = threshold_table(compute_tuned, compute_transfer, width_results)
+    thresholds.to_csv(os.path.join(OUT, "time_to_threshold.csv"), index=False)
+    pivot = thresholds[thresholds.delta == 0.01].pivot_table(index="setting", columns="arm",
+                                                             values="flops_transfer", dropna=False)
     print(f"\nC. training FLOPs to reach (best tuned loss of the setting + 0.01), LR from D=64:\n"
-          f"{p.map(lambda v: '' if pd.isna(v) else f'{v:.2e}' if np.isfinite(v) else 'never')}")
+          f"{pivot.map(lambda v: '' if pd.isna(v) else f'{v:.2e}' if np.isfinite(v) else 'never')}")
     summary["flops_to_best+0.01_transfer"] = {s: {k: (float(v) if np.isfinite(v) else None)
-                                                  for k, v in row.dropna().items()} for s, row in p.iterrows()}
+                                                  for k, v in row.dropna().items()}
+                                              for s, row in pivot.iterrows()}
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=float)
     print("wrote", os.path.join(OUT, "summary.json"))

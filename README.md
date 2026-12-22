@@ -690,26 +690,31 @@ Thresholds used for the time-to-threshold study:
 ---
 
 ## Repository layout
+Each directory has its own README with details; start with the one for the part you need.
 ```
-hpt/            core package
-  data.py          download/split/standardise OpenML 42468
-  parametrization.py  per-layer init / multiplier / LR rules (SP, SP-√D, μP, u-μP)
-  quant.py         QKeras quantisers (frozen-grid / auto scale), transition-rate codes
-  bitnet.py        BitNet weight / input quantisers (TF port of the benchmark's BitLinear)
-  hgq_layers.py    HGQ 0.2.6 HDense with parametrisation multipliers, BOPs-penalised MLP
-  layers.py        ScaledQDense layer
-  model.py         MLP builder
-  train.py         one training run -> JSON (CLI)
-  coord_check.py   forward/backward coordinate checks
-sweeps/         make_sweep.py (LR grids), make_transfer_eval.py (performance runs),
-                make_extra_seeds.py (seeds near the optimum), make_scale_stats.py
-configs/        sweep definitions (JSON)
-condor/         HTCondor launcher (run.sh), submit.sh, sweep.sub, site.env.example
-analysis/       analyze.py, phase2_summary.py, precision.py, transfer_eval.py, finite_width.py,
-                umup_fanout.py, depth.py, std_hgqbit.py, fair_compare.py, style.py
-results/        per-sweep summary CSVs (raw per-run JSONs are not tracked)
+hpt/            core package (README: hpt/README.md)
+  data.py             download / split / standardise OpenML 42468
+  parametrization.py  per-tensor init / multiplier / LR rules (SP, SP-√D, μP, u-μP, standard inits)
+  layers.py           ScaledQDense: dense layer with multiplier and kernel / bias / input quantisers
+  model.py            MLP and residual-MLP builders
+  quant.py            QKeras-style quantisers (frozen latent grid / auto scales), transition-rate codes
+  bitnet.py           BitNet weight / input quantisers (TF port of the benchmark's BitLinear) + ablations
+  hgq_layers.py       HGQ 0.2.6 HDense with parametrisation multipliers, BOPs-penalised MLP
+  train.py            one training run -> result JSON (CLI: python -m hpt.train)
+  diagnostics.py      per-step gradient / update / scale / activation sizes (--diag)
+  coord_check.py      forward / backward coordinate checks
+  hls_export.py       trained model -> Keras twin -> hls4ml project with precision policies
+  fixed_emu.py        bit-accurate NumPy + C emulator of the hls4ml fixed-point arithmetic
+  hls_eval.py         Python-vs-HLS comparison of one trained model (CLI)
+sweeps/         configs -> condor job lists (README: sweeps/README.md)
+configs/        sweep definitions, one JSON per sweep (README: configs/README.md)
+condor/         HTCondor launcher for lxplus (README: condor/README.md)
+analysis/       result JSONs / CSVs -> plots and tables (README: analysis/README.md)
+docs/           derivations.md (maths of every parametrisation and QAT method),
+                hls_pipeline.md (study 6: export, emulation, precision policies)
+results/        per-sweep summary CSVs (raw per-run JSONs are not tracked; analysis reads the CSVs)
 plots/          all figures
-tests/          pytest unit tests
+tests/          pytest unit tests (README: tests/README.md)
 ```
 
 ---

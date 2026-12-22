@@ -1,10 +1,22 @@
-"""Side project: LR curves of the standard (framework-default) models, and LR / beta transfer for
-BitNet and legacy HGQ.
+"""Side project: LR transfer of framework-default ("standard") inits, and LR / beta transfer for BitNet and HGQ.
 
-python -m analysis.std_hgqbit std_fp32          # overlay on v2_phase1_fp32 (SP / muP / u-muP)
-python -m analysis.std_hgqbit std_benchproto    # benchmark protocol, metric best_val_loss
-python -m analysis.std_hgqbit hgqbit_bitnet     # + eta*(BitNet) / eta*(FP32)
-python -m analysis.std_hgqbit hgqbit_hgq        # per beta variant + bits / BOPs at eta*
+Question: are the Keras / PyTorch default initialisations width-transferable (they are "SP" in the
+muP sense), and does LR transfer across width / precision survive BitNet (binary / ternary BitLinear)
+and legacy HGQ (learned per-weight bit-widths with a BOPs penalty beta * BOPs)?
+
+Sweeps (one per call; the branch is chosen by the sweep-name prefix):
+  python -m analysis.std_hgqbit std_fp32          # overlay on v2_phase1_fp32 (SP / muP / u-muP)
+  python -m analysis.std_hgqbit std_benchproto    # benchmark protocol, metric best_val_loss
+  python -m analysis.std_hgqbit hgqbit_bitnet     # + eta*(BitNet) / eta*(FP32)
+  python -m analysis.std_hgqbit hgqbit_hgq        # per beta variant + bits / BOPs at eta*
+
+Outputs (plots/<sweep>/), per group <name> (e.g. a precision, or precision_betavariant for HGQ):
+  optimum_<name>.csv, curves_<metric>_<name>.png    LR curves and fitted eta* per (arm, width)
+  eta_star_vs_width_<name>.png, degradation_<name>.csv
+                                                    eta* vs width; loss penalty of eta*(D=d_base) at width D
+  precision_ratio_<name>.csv                        (BitNet / HGQ) log2 eta*(quantised) / eta*(FP32)
+  beta_transfer.csv                                 (HGQ) loss, mean kernel bits and BOPs at the best grid LR
+  summary.json                                      slopes of log2 eta* vs log2 D, and other headline numbers
 
 Reference FP32 sweeps are read from the summary CSVs (results/<sweep>.csv) of this checkout, or of
 --ref-root (e.g. the main checkout). Reuses fit/plot helpers from analysis.analyze; the loader is
@@ -24,39 +36,48 @@ from .analyze import (CFG_COLS, PROJECT_DIR, arm_label, optimum_table, plot_curv
 
 EXTRA_CFG = ["hidden_dims", "task", "schedule", "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "hidden_lr_exp"]
 SIDE_CACHE_VERSION = "side1"
+# arm -> sweep holding its FP32 reference (for the precision ratio eta*(quantised) / eta*(FP32))
 FP32_REFS = {"sp": "v2_phase1_fp32", "mup": "v2_phase1_fp32", "umup": "v2_phase1_fp32",
              "std_torch": "std_fp32", "std_glorot": "std_fp32", "std_lecun": "std_fp32"}
 
 
 def load(sweep, root=PROJECT_DIR):
-    """One row per run, analyze.collect's columns plus the side-project options and HGQ stats."""
+    """One row per run, analyze.collect's columns plus the side-project options and HGQ stats.
+
+    Extra columns: EXTRA_CFG (with defaults for runs that predate an option), best_val_auc,
+    kernel_bits_mean (HGQ: mean learned kernel bit-width at the end), final_bops, wq_zero_frac (mean
+    fraction of quantised weights that are zero, over layers). best_val_loss / final_val_loss /
+    final_val_acc are NaN for diverged runs. The table is cached in <root>/results/<sweep>.csv.
+    """
     res_dir = os.path.join(root, "results", sweep)
     cache = os.path.join(root, "results", f"{sweep}.csv")
     if os.path.exists(cache) and (not os.path.isdir(res_dir)
                                   or os.path.getmtime(cache) > os.path.getmtime(res_dir)):
         df = pd.read_csv(cache, low_memory=False)
+        # without raw JSONs the CSV is all there is (whatever its version); otherwise it must be ours
         if not os.path.isdir(res_dir) or ("_cache_v" in df and (df["_cache_v"].astype(str) == SIDE_CACHE_VERSION).all()):
             df["tag"] = df["tag"].fillna("") if "tag" in df else ""
             return df
     rows = []
-    for f in glob.glob(os.path.join(res_dir, "*.json")):
-        r = json.load(open(f))
-        c = r["config"]
-        row = {k: c.get(k) for k in CFG_COLS + EXTRA_CFG}
-        row["arm"] = arm_label(c)
-        for k, v in (("hidden_dims", ""), ("task", "multiclass"), ("schedule", "warmup_cosine"),
-                     ("hgq_beta", 3e-6), ("hgq_beta_exp", 0.0), ("hidden_lr_exp", 1.0), ("tag", "")):
-            row[k] = row.get(k) if row.get(k) is not None else v
-        row.update({k: r.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
-                                          "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
-                                          "final_val_auc", "final_bops")})
-        h = r["history"]
-        if r["diverged"]:
+    for path in glob.glob(os.path.join(res_dir, "*.json")):
+        run = json.load(open(path))
+        cfg = run["config"]
+        row = {k: cfg.get(k) for k in CFG_COLS + EXTRA_CFG}
+        row["arm"] = arm_label(cfg)
+        for key, default in (("hidden_dims", ""), ("task", "multiclass"), ("schedule", "warmup_cosine"),
+                             ("hgq_beta", 3e-6), ("hgq_beta_exp", 0.0), ("hidden_lr_exp", 1.0), ("tag", "")):
+            row[key] = row.get(key) if row.get(key) is not None else default
+        row.update({k: run.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
+                                            "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
+                                            "final_val_auc", "final_bops")})
+        history = run["history"]
+        if run["diverged"]:
             row["best_val_loss"] = np.nan
-        row["best_val_auc"] = max(h["val_auc"]) if h.get("val_auc") and not r["diverged"] else np.nan
-        if h.get("kernel_bits"):
-            row["kernel_bits_mean"] = float(np.mean(h["kernel_bits"][-1]))
-        w_last = h["weights"][-1] if h.get("weights") else None
+        row["best_val_auc"] = (max(history["val_auc"]) if history.get("val_auc") and not run["diverged"]
+                               else np.nan)
+        if history.get("kernel_bits"):
+            row["kernel_bits_mean"] = float(np.mean(history["kernel_bits"][-1]))
+        w_last = history["weights"][-1] if history.get("weights") else None
         if w_last:
             row["wq_zero_frac"] = float(np.mean([w["wq_zero_frac"] for w in w_last]))
         row["sweep"] = sweep
@@ -84,106 +105,119 @@ def load_ref(sweep, ref_root):
 
 def beta_variant(df):
     """file-name safe label: beta3e-06, or beta3e-06_wexp2 for beta * (d_base/D)**2"""
-    return df.apply(lambda r: f"beta{r['hgq_beta']:.0e}" + (f"_wexp{r['hgq_beta_exp']:g}"
-                                                         if r["hgq_beta_exp"] else ""), axis=1)
+    return df.apply(lambda run: f"beta{run['hgq_beta']:.0e}" + (f"_wexp{run['hgq_beta_exp']:g}"
+                                                             if run["hgq_beta_exp"] else ""), axis=1)
 
 
 def analyse_group(g, name, plot_dir, metric, facet="arm", d_base=64):
-    gcols = [facet, "width"]
-    opt = optimum_table(g, gcols, metric=metric)
+    """Fit eta* per (facet, width) for the runs `g`, plot LR curves / eta* vs width, write CSVs.
+
+    Writes optimum_<name>.csv, curves_<metric>_<name>.png and, if there are several widths,
+    eta_star_vs_width_<name>.png and degradation_<name>.csv (loss penalty at width D of the eta*
+    fitted at d_base) into plot_dir. Returns the analyze.optimum_table DataFrame.
+    """
+    group_cols = [facet, "width"]
+    opt = optimum_table(g, group_cols, metric=metric)
     opt.to_csv(os.path.join(plot_dir, f"optimum_{name}.csv"), index=False)
     print(f"\n== {name}\n" + opt.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
     plot_curves(g, facet, "width", metric, name, os.path.join(plot_dir, f"curves_{metric}_{name}.png"), opt)
     if g["width"].nunique() > 1:
         plot_optimum(opt, facet, os.path.join(plot_dir, f"eta_star_vs_width_{name}.png"), name)
-        deg = transfer_degradation(g, opt, gcols, d_base, metric=metric)
-        if len(deg):
-            deg.to_csv(os.path.join(plot_dir, f"degradation_{name}.csv"), index=False)
+        degradation = transfer_degradation(g, opt, group_cols, d_base, metric=metric)
+        if len(degradation):
+            degradation.to_csv(os.path.join(plot_dir, f"degradation_{name}.csv"), index=False)
             print(f"loss penalty of eta*(D={d_base}) at width D:\n" +
-                  deg.pivot_table(index="width", columns=facet, values="degradation")
+                  degradation.pivot_table(index="width", columns=facet, values="degradation")
                   .to_string(float_format=lambda v: f"{v:.4f}"))
     return opt
 
 
 def slopes(opt, facet="arm"):
+    """{facet value: slope b of the fit log2 eta* = a + b log2 D} (0 = LR transfers across width)."""
     out = {}
-    for fv, o in opt.groupby(facet):
-        o = o[np.isfinite(o["eta_star"])]
-        if len(o) >= 2:
-            out[fv] = float(np.polyfit(np.log2(o["width"]), np.log2(o["eta_star"]), 1)[0])
+    for facet_value, optima in opt.groupby(facet):
+        optima = optima[np.isfinite(optima["eta_star"])]
+        if len(optima) >= 2:
+            out[facet_value] = float(np.polyfit(np.log2(optima["width"]), np.log2(optima["eta_star"]), 1)[0])
     return out
 
 
 def main():
-    p = argparse.ArgumentParser()
-    p.add_argument("sweep")
-    p.add_argument("--ref-root", default="/eos/home-d/dsloot/hyperparameter_transfer",
-                   help="checkout holding the FP32 reference summary CSVs (read-only)")
-    p.add_argument("--d-base", type=int, default=64)
-    a = p.parse_args()
-    df = load(a.sweep)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("sweep")
+    parser.add_argument("--ref-root", default="/eos/home-d/dsloot/hyperparameter_transfer",
+                        help="checkout holding the FP32 reference summary CSVs (read-only)")
+    parser.add_argument("--d-base", type=int, default=64)
+    args = parser.parse_args()
+    df = load(args.sweep)
     if df.empty:
         print("no results")
         return
     print(f"{len(df)} runs, {int(df['diverged'].astype(bool).sum())} diverged")
-    plot_dir = os.path.join(PROJECT_DIR, "plots", a.sweep)
+    plot_dir = os.path.join(PROJECT_DIR, "plots", args.sweep)
     os.makedirs(plot_dir, exist_ok=True)
     summary = {}
 
-    if a.sweep.startswith("std_fp32"):
-        ref = load_ref("v2_phase1_fp32", a.ref_root)
+    if args.sweep.startswith("std_fp32"):
+        # standard inits vs SP / muP / u-muP under the same protocol, on the shared widths
+        ref = load_ref("v2_phase1_fp32", args.ref_root)
         ref = ref[ref["arm"].isin(["sp", "mup", "umup"]) & ref["width"].isin(df["width"].unique())]
         both = pd.concat([ref, df], ignore_index=True)
-        opt = analyse_group(both, "fp32_std_vs_sp_mup_umup", plot_dir, "final_val_loss", d_base=a.d_base)
+        opt = analyse_group(both, "fp32_std_vs_sp_mup_umup", plot_dir, "final_val_loss", d_base=args.d_base)
         summary["slope_log2_eta_star_vs_log2_D"] = slopes(opt)
 
-    elif a.sweep.startswith("std_benchproto"):
-        for prec, g in df.groupby("precision"):
-            opt = analyse_group(g, f"benchproto_{prec}", plot_dir, "best_val_loss", d_base=a.d_base)
+    elif args.sweep.startswith("std_benchproto"):
+        # benchmark protocol (constant LR, no schedule): judge by the best epoch, not the last one
+        for prec, prec_runs in df.groupby("precision"):
+            opt = analyse_group(prec_runs, f"benchproto_{prec}", plot_dir, "best_val_loss", d_base=args.d_base)
             summary[f"slope_{prec}"] = slopes(opt)
-            best = g.groupby(["arm", "width", "eta0"])["best_val_auc"].mean().reset_index()
+            # AUC at the benchmark's fixed LR of 1e-3, to compare with its published numbers
+            auc_means = prec_runs.groupby(["arm", "width", "eta0"])["best_val_auc"].mean().reset_index()
             summary[f"auc_at_eta1e-3_{prec}"] = {
-                f"{r.arm}_D{r.width}": round(r.best_val_auc, 5)
-                for r in best[np.isclose(best["eta0"], 1e-3)].itertuples()}
+                f"{rec.arm}_D{rec.width}": round(rec.best_val_auc, 5)
+                for rec in auc_means[np.isclose(auc_means["eta0"], 1e-3)].itertuples()}
 
-    elif a.sweep.startswith("hgqbit_bitnet") or a.sweep.startswith("hgqbit_hgq"):
-        hgq = a.sweep.startswith("hgqbit_hgq")
-        if hgq:
+    elif args.sweep.startswith("hgqbit_bitnet") or args.sweep.startswith("hgqbit_hgq"):
+        is_hgq = args.sweep.startswith("hgqbit_hgq")
+        if is_hgq:
             df["variant"] = beta_variant(df)
-        groups = df.groupby(["precision", "variant"]) if hgq else df.groupby(["precision"])
-        fp32 = {}
-        for arm, sw in FP32_REFS.items():
-            r = load_ref(sw, a.ref_root)
-            if len(r):
-                r = r[(r["arm"] == arm) & r["width"].isin(df["width"].unique())]
-                if len(r):
-                    fp32[arm] = optimum_table(r, ["arm", "width"])
-        fp32 = pd.concat(fp32.values(), ignore_index=True) if fp32 else pd.DataFrame()
-        for key, g in groups:
+        groups = df.groupby(["precision", "variant"]) if is_hgq else df.groupby(["precision"])
+        # FP32 eta* per (arm, width) of the matching reference sweep, for the precision ratio
+        fp32_optima = {}
+        for arm, ref_sweep in FP32_REFS.items():
+            ref = load_ref(ref_sweep, args.ref_root)
+            if len(ref):
+                ref = ref[(ref["arm"] == arm) & ref["width"].isin(df["width"].unique())]
+                if len(ref):
+                    fp32_optima[arm] = optimum_table(ref, ["arm", "width"])
+        fp32_optima = pd.concat(fp32_optima.values(), ignore_index=True) if fp32_optima else pd.DataFrame()
+        for key, group in groups:
             key = key if isinstance(key, tuple) else (key,)
             name = "_".join(str(k) for k in key)
-            opt = analyse_group(g, name, plot_dir, "final_val_loss", d_base=a.d_base)
+            opt = analyse_group(group, name, plot_dir, "final_val_loss", d_base=args.d_base)
             summary[f"slope_{name}"] = slopes(opt)
-            if len(fp32):   # transfer across precision: eta*(quantised) / eta*(FP32), same arm and width
-                m = opt.merge(fp32[["arm", "width", "eta_star"]], on=["arm", "width"], suffixes=("", "_fp32"))
-                m["log2_ratio"] = np.log2(m["eta_star"] / m["eta_star_fp32"])
-                m.to_csv(os.path.join(plot_dir, f"precision_ratio_{name}.csv"), index=False)
+            if len(fp32_optima):   # transfer across precision: eta*(quantised) / eta*(FP32), same arm and width
+                ratio = opt.merge(fp32_optima[["arm", "width", "eta_star"]], on=["arm", "width"],
+                                  suffixes=("", "_fp32"))
+                ratio["log2_ratio"] = np.log2(ratio["eta_star"] / ratio["eta_star_fp32"])
+                ratio.to_csv(os.path.join(plot_dir, f"precision_ratio_{name}.csv"), index=False)
                 print("log2 eta*(quantised)/eta*(FP32):\n" +
-                      m.pivot_table(index="width", columns="arm", values="log2_ratio")
+                      ratio.pivot_table(index="width", columns="arm", values="log2_ratio")
                       .to_string(float_format=lambda v: f"{v:+.2f}"))
-        if hgq:   # beta transfer: bit allocation and loss at each run's own eta* (nearest grid point)
+        if is_hgq:   # beta transfer: bit allocation and loss at the best grid LR of each (arm, variant, width)
             rows = []
-            for (arm, var, w), g in df.groupby(["arm", "variant", "width"]):
-                mean = g.groupby("eta0")[["final_val_loss", "kernel_bits_mean", "final_bops"]].mean()
+            for (arm, variant, width), group in df.groupby(["arm", "variant", "width"]):
+                mean = group.groupby("eta0")[["final_val_loss", "kernel_bits_mean", "final_bops"]].mean()
                 if mean["final_val_loss"].notna().any():
-                    best = mean["final_val_loss"].idxmin()
-                    rows.append({"arm": arm, "variant": var, "width": w, "eta0": best,
-                                 **mean.loc[best].to_dict()})
-            bt = pd.DataFrame(rows)
-            bt.to_csv(os.path.join(plot_dir, "beta_transfer.csv"), index=False)
+                    best_eta = mean["final_val_loss"].idxmin()
+                    rows.append({"arm": arm, "variant": variant, "width": width, "eta0": best_eta,
+                                 **mean.loc[best_eta].to_dict()})
+            beta_table = pd.DataFrame(rows)
+            beta_table.to_csv(os.path.join(plot_dir, "beta_transfer.csv"), index=False)
             for col in ("final_val_loss", "kernel_bits_mean"):
-                print(f"\n{col} at eta*:\n" + bt.pivot_table(index="width", columns=["arm", "variant"],
-                                                            values=col).to_string(float_format=lambda v: f"{v:.3f}"))
+                print(f"\n{col} at eta*:\n" + beta_table.pivot_table(index="width", columns=["arm", "variant"],
+                                                                    values=col)
+                      .to_string(float_format=lambda v: f"{v:.3f}"))
 
     with open(os.path.join(plot_dir, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=float)

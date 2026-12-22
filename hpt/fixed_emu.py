@@ -1,8 +1,13 @@
 """Vectorised bit-accurate emulation of an hls4ml (Vivado, io_parallel, Latency) Dense/ReLU chain.
 
-hls4ml's own emulation (compile + predict) runs ap_fixed arithmetic at ~5e7 MAC/s: 20k test events
-take 200 s at width 512 and 800 s at 1024 per precision policy. This reproduces the same arithmetic
-with integer NumPy, reading every type from the converted (not compiled) hls4ml ModelGraph:
+Pipeline position: hpt.hls_export.convert(..., compile=False) -> emulate(hls_model, X) -> hpt.hls_eval
+metrics. Entry points: emulate (outputs + optional overflow statistics), truncating_products (cost of
+the slow path, used to size event subsamples), and the building blocks FixedType, requant,
+from_float, weight_values, dense_round.
+
+Why: hls4ml's own emulation (compile + predict) runs ap_fixed arithmetic at ~5e7 MAC/s: 20k test
+events take 200 s at width 512 and 800 s at 1024 per precision policy. This reproduces the same
+arithmetic with integer NumPy, reading every type from the converted (not compiled) hls4ml ModelGraph:
 
   input       x_t = input_t(float x)                              (Q and O modes of input_t)
   Dense       mult = accum_t(x * w)  per product                  (nnet_dense_latency.h)
@@ -12,7 +17,22 @@ with integer NumPy, reading every type from the converted (not compiled) hls4ml 
   weights     the writer prints them with `fractional` decimals and C++ parses that text into
               weight_t (exact for values on the type's grid)
 
+Representation: a fixed-point tensor is an int64 array k together with its number of fractional bits
+f (value = k * 2^-f). Casting to a type t = changing units to 2^-t.f with t's quantisation (Q, rounding)
+mode, then applying t's overflow (O) mode to the integer range of t.
+
+Quantisation modes (ap_fixed names; all act on the bits dropped below the new LSB):
+  TRN floor (the default), TRN_ZERO toward zero, RND half toward +inf, RND_ZERO half toward zero,
+  RND_MIN_INF half toward -inf, RND_INF half away from zero, RND_CONV half to even.
+Overflow modes: WRAP (default) keeps the low W bits (two's complement: mask, then sign extension),
+SAT / SAT_SYM clip to the range (SAT_SYM: symmetric for signed types), SAT_ZERO sets overflows to 0.
+
 hls_eval checks it against hls4ml's compiled predict on a subsample of every model (must be equal).
+
+Usage::
+
+    stats = {}
+    logits = emulate(hls_model, X, stats)   # float64 (n_events, n_out); stats: out-of-range fractions
 """
 import ctypes
 import hashlib
@@ -23,10 +43,15 @@ import tempfile
 
 import numpy as np
 
+# Quantisation modes in the order of the C kernel's `mode` switch (index = mode number).
 _MODES = ("TRN", "RND", "RND_CONV", "TRN_ZERO", "RND_ZERO", "RND_MIN_INF", "RND_INF")
+# C++ source of the per-product rounding kernel (the slow path of _dense). The compiled library is
+# cached under a hash of this text, so editing it (even comments) triggers one recompilation.
 _C_SRC = r"""
 #include <stdint.h>
 #include <string.h>
+/* k / 2^s rounded by quantisation mode `mode` (index into fixed_emu._MODES); s > 0.
+   fl = floor(k / 2^s) (arithmetic shift), rem = k - fl * 2^s in [0, 2^s). */
 static inline int64_t rs(int64_t k, int s, int mode) {
     int64_t fl = k >> s, rem = k - (fl << s), half = ((int64_t)1) << (s - 1);
     switch (mode) {
@@ -63,42 +88,63 @@ def _kernel():
     global _LIB
     if _LIB is None:
         tag = hashlib.sha1(_C_SRC.encode()).hexdigest()[:10]
-        d = os.environ.get("TMPDIR", tempfile.gettempdir())
-        so = os.path.join(d, f"hpt_fixed_emu_{tag}_{os.getuid()}.so")
-        if not os.path.exists(so):
-            src = so[:-3] + f".{os.getpid()}.c"
-            with open(src, "w") as f:
+        cache_dir = os.environ.get("TMPDIR", tempfile.gettempdir())
+        so_path = os.path.join(cache_dir, f"hpt_fixed_emu_{tag}_{os.getuid()}.so")
+        if not os.path.exists(so_path):
+            # compile to process-unique names, then rename atomically: concurrent jobs on one node
+            # never load a half-written library
+            src_path = so_path[:-3] + f".{os.getpid()}.c"
+            with open(src_path, "w") as f:
                 f.write(_C_SRC)
-            tmp = so + f".{os.getpid()}"
-            subprocess.run(["g++", "-O3", "-march=native", "-shared", "-fPIC", "-x", "c++", src, "-o", tmp],
-                           check=True, capture_output=True)
-            os.replace(tmp, so)
-            os.remove(src)
-        lib = ctypes.CDLL(so)
-        p = ctypes.POINTER(ctypes.c_int64)
-        lib.dense_round.argtypes = [p, p, p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
-                                    ctypes.c_int, ctypes.c_int]
+            tmp_path = so_path + f".{os.getpid()}"
+            subprocess.run(["g++", "-O3", "-march=native", "-shared", "-fPIC", "-x", "c++", src_path,
+                            "-o", tmp_path], check=True, capture_output=True)
+            os.replace(tmp_path, so_path)
+            os.remove(src_path)
+        lib = ctypes.CDLL(so_path)
+        int64_ptr = ctypes.POINTER(ctypes.c_int64)
+        lib.dense_round.argtypes = [int64_ptr, int64_ptr, int64_ptr, ctypes.c_int64, ctypes.c_int64,
+                                    ctypes.c_int64, ctypes.c_int, ctypes.c_int]
         _LIB = lib
     return _LIB
 
 
 def dense_round(xk, wk, s, mode):
-    """sum_i round_shift(x[r, i] * w[i, j], s, mode) for every event r (exact int64)."""
+    """sum_i round_shift(x[r, i] * w[i, j], s, mode) for every event r (exact int64).
+
+    Args:
+        xk: integer inputs, shape (n_events, n_in); wk: integer weights, shape (n_in, n_out).
+        s: number of bits (> 0) dropped from every product; mode: quantisation mode name (_MODES).
+
+    Returns:
+        int64 array (n_events, n_out).
+    """
     x = np.ascontiguousarray(xk, np.int64)
     w = np.ascontiguousarray(wk, np.int64)
     out = np.empty((x.shape[0], w.shape[1]), np.int64)
-    p = ctypes.POINTER(ctypes.c_int64)
-    _kernel().dense_round(x.ctypes.data_as(p), w.ctypes.data_as(p), out.ctypes.data_as(p),
+    int64_ptr = ctypes.POINTER(ctypes.c_int64)
+    _kernel().dense_round(x.ctypes.data_as(int64_ptr), w.ctypes.data_as(int64_ptr),
+                          out.ctypes.data_as(int64_ptr),
                           x.shape[0], x.shape[1], w.shape[1], int(s), _MODES.index(mode))
     return out
 
 
 class FixedType:
+    """An hls4ml fixed-point precision (ap_fixed<W,I,Q,O> / ap_ufixed) as plain Python attributes.
+
+    Built from an hls4ml FixedPrecisionType (`layer.types[...].precision`). Attributes:
+        w: total bits W; i: integer bits I (incl. the sign bit if signed); f = W - I fractional bits;
+        signed: bool; q: quantisation mode name ("TRN", "RND_CONV", ...); o: overflow mode name
+        ("WRAP", "SAT", "SAT_SYM", "SAT_ZERO").
+    Values are stored as integers k (value = k * 2^-f) in [lo, hi].
+    """
+
     def __init__(self, prec):
         self.w = int(prec.width)
         self.i = int(prec.integer)
         self.signed = bool(prec.signed)
         self.f = self.w - self.i
+        # hls4ml stores the modes as enums (e.g. RoundingMode.RND_CONV) or None: keep the bare name
         self.q = str(getattr(prec, "rounding_mode", "TRN")).split(".")[-1].upper()
         self.o = str(getattr(prec, "saturation_mode", "WRAP")).split(".")[-1].upper()
         if self.q in ("NONE", ""):
@@ -121,6 +167,7 @@ class FixedType:
         return (1 << (self.w - 1)) - 1 if self.signed else (1 << self.w) - 1
 
     def overflow(self, k):
+        """Apply the O mode to integers k already in units 2^-f (returns k unchanged if in range)."""
         if k.size == 0 or (k.min() >= self.lo and k.max() <= self.hi):
             return k                             # nothing out of range (the usual case)
         if self.o.startswith("SAT"):
@@ -131,32 +178,34 @@ class FixedType:
         mask = (1 << self.w) - 1                 # WRAP: two's complement, via a bit mask
         if not self.signed:
             return k & mask
-        h = 1 << (self.w - 1)
-        return ((k + h) & mask) - h
+        # signed: shift by half the range so the mask keeps the low W bits, then shift back
+        # (equivalent to sign-extending bit W-1)
+        half_range = 1 << (self.w - 1)
+        return ((k + half_range) & mask) - half_range
 
 
 def _round_shift(k, s, mode):
-    """k / 2^s rounded by an ap quantisation mode (k int64, s > 0)."""
+    """k / 2^s rounded by an ap quantisation mode (k int64, s > 0). NumPy twin of the C kernel's rs()."""
     if mode == "TRN":
         return k >> s                            # floor
-    d = 1 << s
-    fl = k >> s
-    rem = k & (d - 1)                            # in [0, d)
-    half = d >> 1
+    divisor = 1 << s
+    floored = k >> s
+    rem = k & (divisor - 1)                      # in [0, divisor)
+    half = divisor >> 1
     if mode == "TRN_ZERO":
-        return np.where((k < 0) & (rem != 0), fl + 1, fl)
+        return np.where((k < 0) & (rem != 0), floored + 1, floored)
     up = rem > half
     tie = rem == half
     if mode == "RND":                            # half toward +inf
-        return fl + (up | tie)
+        return floored + (up | tie)
     if mode == "RND_ZERO":
-        return fl + (up | (tie & (k < 0)))
+        return floored + (up | (tie & (k < 0)))
     if mode == "RND_MIN_INF":
-        return fl + up
+        return floored + up
     if mode == "RND_INF":                        # half away from zero
-        return fl + (up | (tie & (k >= 0)))
+        return floored + (up | (tie & (k >= 0)))
     if mode == "RND_CONV":                       # half to even
-        return fl + (up | (tie & ((fl & 1) == 1)))
+        return floored + (up | (tie & ((floored & 1) == 1)))
     raise ValueError(mode)
 
 
@@ -165,7 +214,7 @@ def requant(k, f_from, t, stats=None, name=None):
     stats: dict collecting the fraction of values outside t's range (wrapped or saturated)."""
     k = np.asarray(k, np.int64)
     if t.f >= f_from:
-        k = k << (t.f - f_from)
+        k = k << (t.f - f_from)                  # finer grid: exact
     else:
         k = _round_shift(k, f_from - t.f, t.q)
     if stats is not None:
@@ -176,39 +225,51 @@ def requant(k, f_from, t, stats=None, name=None):
 def from_float(x, t, extra=24):
     """float array -> integer of type t (via a 2^-(f+extra) grid, then t's Q / O modes)."""
     x = np.asarray(x, np.float64)
-    f0 = t.f + extra
-    k = np.floor(x * 2.0 ** f0)                 # exact for |x| * 2^f0 < 2^53
-    exact = (x * 2.0 ** f0 == k)
+    f_fine = t.f + extra
+    k = np.floor(x * 2.0 ** f_fine)              # exact for |x| * 2^f_fine < 2^53
+    exact = (x * 2.0 ** f_fine == k)
     k = k.astype(np.int64)
     if t.q == "TRN":
         return t.overflow(k >> extra)
     # one sticky bit below the fine grid, so a value strictly between grid points is never a tie
-    return requant((k << 1) | (~exact).astype(np.int64), f0 + 1, t)
+    return requant((k << 1) | (~exact).astype(np.int64), f_fine + 1, t)
 
 
 def weight_values(var, t):
-    """the weight / bias values as the generated C++ holds them (printed text, parsed into t)"""
+    """the weight / bias values as the generated C++ holds them (printed text, parsed into t)
+
+    hls4ml's WriteWeightsTxt prints every value with as many decimals as t has fractional bits (or the
+    variable's precision_fmt); since 2^-f has exactly f decimals, values on t's grid survive exactly,
+    and others are rounded once by the printing and again by t's Q mode when C++ parses the literal.
+    """
     data = np.asarray(var.data, np.float64)
     fmt = getattr(var, "precision_fmt", None) or "{:.%df}" % max(0, t.f)
-    flat = np.array([float(fmt.format(v)) for v in data.ravel()]).reshape(data.shape)
-    return from_float(flat, t)
+    printed = np.array([float(fmt.format(v)) for v in data.ravel()]).reshape(data.shape)
+    return from_float(printed, t)
 
 
 def _dense(xk, fx, wk, fw, bk, fb, acc_t, res_t, stats=None, name=None):
-    fp = fx + fw
-    if acc_t.f >= fp:                            # every product exact on the accumulator grid
-        # exact in float64 while |sum| < 2^53 (in units 2^-fp)
+    """One hls4ml dense_latency layer on integers: inputs xk (units 2^-fx), weights wk (2^-fw), bias
+    bk (2^-fb). Returns (result integers, res_t.f)."""
+    f_prod = fx + fw                             # fractional bits of an exact product x * w
+    if acc_t.f >= f_prod:                        # every product exact on the accumulator grid
+        # Fast path: sum the exact products with a BLAS matmul in float64. Every partial sum is an
+        # integer bounded by max|x| * max_j sum_i |w_ij|, so it is exact while that bound fits the
+        # 53-bit mantissa (checked against 2^52 for margin; else int64 matmul). WRAP accumulation is
+        # modular, so summing first and wrapping once is identical.
         bound = np.abs(xk).max(initial=0) * np.abs(wk).sum(axis=0).max(initial=0)
         if bound < 2 ** 52:
-            s = (xk.astype(np.float64) @ wk.astype(np.float64)).astype(np.int64)
+            acc_sum = (xk.astype(np.float64) @ wk.astype(np.float64)).astype(np.int64)
         else:
-            s = xk @ wk
-        s = s << (acc_t.f - fp)
-    else:                                        # per-product rounding to the accumulator LSB (C kernel)
-        s = dense_round(xk, wk, fp - acc_t.f, acc_t.q)
+            acc_sum = xk @ wk
+        acc_sum = acc_sum << (acc_t.f - f_prod)
+    else:
+        # Slow path: dense_latency casts every product to accum_t before summing, so each product is
+        # rounded to the accumulator LSB with accum_t's Q mode (C kernel)
+        acc_sum = dense_round(xk, wk, f_prod - acc_t.f, acc_t.q)
     if acc_t.o.startswith("SAT"):
         raise NotImplementedError("saturating accumulators are order dependent")
-    acc = requant(bk, fb, acc_t)[None, :] + s
+    acc = requant(bk, fb, acc_t)[None, :] + acc_sum
     if stats is not None:
         stats[name + ".accum"] = float(np.mean((acc < acc_t.lo) | (acc > acc_t.hi)))
     acc = acc_t.overflow(acc)
@@ -216,25 +277,34 @@ def _dense(xk, fx, wk, fw, bk, fb, acc_t, res_t, stats=None, name=None):
 
 
 def _layer_types(layer):
+    """(weight, bias, accumulator) FixedTypes of an hls4ml Dense layer."""
     return (FixedType(layer.weights["weight"].type.precision), FixedType(layer.weights["bias"].type.precision),
             FixedType(layer.types["accum_t"].precision))
 
 
 def truncating_products(hm):
-    """products per event that need per-product rounding (the slow path of the emulator)"""
-    n, f = 0, None
+    """products per event that need per-product rounding (the slow path of the emulator)
+
+    hm: converted hls4ml ModelGraph. A Dense layer is on the slow path when its accumulator has fewer
+    fractional bits than input + weight (typically FP32 models under narrow policies).
+    """
+    n_slow, f_in = 0, None
     for layer in hm.get_layers():
         out_t = FixedType(layer.get_output_variable().type.precision)
         if layer.class_name == "Dense":
-            wt, _, at = _layer_types(layer)
-            if at.f < f + wt.f:
-                n += int(np.prod(layer.weights["weight"].data.shape))
-        f = out_t.f
-    return n
+            weight_t, _, accum_t = _layer_types(layer)
+            if accum_t.f < f_in + weight_t.f:
+                n_slow += int(np.prod(layer.weights["weight"].data.shape))
+        f_in = out_t.f                           # fractional bits of the next layer's input
+    return n_slow
 
 
 def _plan(hm):
-    """per-layer operations with the weights already converted to integers"""
+    """per-layer operations with the weights already converted to integers
+
+    Returns a list of tuples (kind, layer name, output FixedType, ...):
+        ("input", name, out_t), ("dense", name, out_t, wk, fw, bk, fb, accum_t), ("act", name, out_t, act).
+    """
     ops = []
     for layer in hm.get_layers():
         cls = layer.class_name
@@ -242,10 +312,11 @@ def _plan(hm):
         if cls in ("Input", "InputLayer"):
             ops.append(("input", layer.name, out_t))
         elif cls == "Dense":
-            wt, bt, at = _layer_types(layer)
-            wk = weight_values(layer.weights["weight"], wt)
-            bk = weight_values(layer.weights["bias"], bt).ravel()
-            ops.append(("dense", layer.name, out_t, wk.reshape(-1, bk.size), wt.f, bk, bt.f, at))
+            weight_t, bias_t, accum_t = _layer_types(layer)
+            wk = weight_values(layer.weights["weight"], weight_t)
+            bk = weight_values(layer.weights["bias"], bias_t).ravel()
+            ops.append(("dense", layer.name, out_t, wk.reshape(-1, bk.size), weight_t.f, bk, bias_t.f,
+                        accum_t))
         elif cls in ("Activation", "ReLU"):
             act = layer.get_attr("activation", "linear").lower()
             if act not in ("relu", "linear"):
@@ -257,18 +328,19 @@ def _plan(hm):
 
 
 def _run(ops, X, stats):
-    x, f = None, 0
+    """Execute a _plan on float inputs X; returns float64 outputs."""
+    x, f = None, 0                               # current integer tensor and its fractional bits
     for op in ops:
         kind, name, out_t = op[:3]
         if kind == "input":
             x = from_float(X, out_t)
             if stats is not None:
-                fl = np.floor(np.asarray(X, np.float64) * 2.0 ** out_t.f)
-                stats["input"] = float(np.mean((fl < out_t.lo) | (fl > out_t.hi)))
+                floored = np.floor(np.asarray(X, np.float64) * 2.0 ** out_t.f)
+                stats["input"] = float(np.mean((floored < out_t.lo) | (floored > out_t.hi)))
             f = out_t.f
         elif kind == "dense":
-            _, _, _, wk, fw, bk, fb, at = op
-            x, f = _dense(x, f, wk, fw, bk, fb, at, out_t, stats=stats, name=name)
+            _, _, _, wk, fw, bk, fb, accum_t = op
+            x, f = _dense(x, f, wk, fw, bk, fb, accum_t, out_t, stats=stats, name=name)
         else:
             if op[3] == "relu":
                 x = np.maximum(x, 0)
@@ -281,14 +353,14 @@ def emulate(hm, X, stats=None, chunk=16384):
     stats: optional dict, filled with the out-of-range fraction of every accumulator / result.
     Events are processed in chunks (memory)."""
     ops = _plan(hm)
-    outs, acc = [], {}
-    for a in range(0, len(X), chunk):
-        st = {} if stats is not None else None
-        xs = X[a:a + chunk]
-        outs.append(_run(ops, xs, st))
-        if st is not None:
-            for k, v in st.items():
-                acc[k] = acc.get(k, 0.0) + v * len(xs)
+    chunk_outputs, weighted_stats = [], {}
+    for start in range(0, len(X), chunk):
+        chunk_stats = {} if stats is not None else None
+        X_chunk = X[start:start + chunk]
+        chunk_outputs.append(_run(ops, X_chunk, chunk_stats))
+        if chunk_stats is not None:
+            for key, value in chunk_stats.items():
+                weighted_stats[key] = weighted_stats.get(key, 0.0) + value * len(X_chunk)
     if stats is not None:
-        stats.update({k: v / max(len(X), 1) for k, v in acc.items()})
-    return np.concatenate(outs) if outs else np.zeros((0, 1))
+        stats.update({key: value / max(len(X), 1) for key, value in weighted_stats.items()})
+    return np.concatenate(chunk_outputs) if chunk_outputs else np.zeros((0, 1))
