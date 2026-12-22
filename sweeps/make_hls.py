@@ -126,7 +126,8 @@ def bench_lr_runs():
     runs = []
     for arm in ("sp", "mup", "umup"):
         for prec in ("fp32", "fixed7", "fixed4"):
-            for k in range(-8, 9):
+            # u-muP's optimum lies above the first grid (eta* = 0.016 at its edge): extend to ~0.5
+            for k in range(-8, 19 if arm == "umup" else 9):
                 for s in (0, 1):
                     runs.append({**BENCH, "arm": arm, "precision": prec, "scale_mode": "latent", "width": 64,
                                  "eta0": float(f"{1e-3 * 2 ** (k / 2):.6g}"), "seed": s, "save_model": "auto"})
