@@ -656,6 +656,120 @@ Results at D=1024, best held-out val loss:
 - For BitNet, no: plain SP / PyTorch init is better until the auto-scale LR rule (`auto_lrexp`) fixes μP.
 - hls4ml resource / latency estimates for selected Pareto points are a separate stage, not run yet.
 
+### Auto-scale quantisation: LR exponent and scale variants (`auto_lrexp`, `auto_scale`)
+**Question.** QKeras `auto_po2` and BitNet recompute the weight scale from |W|. Theory (docs/derivations.md §4) predicts that μP's hidden LR ∝ 1/D is then too small, and that a hidden LR ∝ (64/D)^γ with γ = 0.5 keeps the code-flip rate width-independent. Does it?
+
+**`auto_lrexp`:** μP with the hidden-layer Adam LR multiplier (64/fan_in)^γ, γ ∈ {0.5, 0.75} (γ = 1 is μP), 2 seeds, D = 32–1024.
+
+| setting | η* slope vs D (γ = 1 / 0.75 / 0.5) | worst transfer penalty (γ = 1 / 0.75 / 0.5) |
+|---|---|---|
+| fixed8, auto_po2 | −0.05 / −0.20 / −0.33 | **0.0010** / 0.0018 / 0.0031 |
+| fixed4, auto_po2 | 0.14 / 0.02 / −0.04 | 0.0028 / 0.0046 / **0.0006** |
+| BitNet binary | 0.95 / 0.71 / 0.33 | 0.050 / 0.035 / **0.021** |
+| BitNet ternary | 0.78 / 0.64 / 0.12 | 0.016 / 0.031 / **0.013** |
+
+The penalty is the val-loss cost of using η*(D=64) at width D (worst over D).
+- **At 8 bits plain μP is best:** the scale is fine enough that its jumps don't matter.
+- **At 4 bits γ = 0.5 halves to quarters the penalty.**
+- **For BitNet γ = 0.5 helps a lot, but even smaller γ is better;** see the BitNet ablation below.
+
+**`auto_scale`:** fixed4, SP and μP, with the scale variants
+- `latent`: frozen power-of-two grid;
+- `auto`: QKeras auto_po2, per channel, every step;
+- `auto_float`: float per-channel scale;
+- `auto_tensor`: one power-of-two scale per tensor;
+- `auto_epoch`: auto_po2 refreshed once per epoch.
+
+| | latent | auto | auto_float | auto_tensor | auto_epoch |
+|---|---|---|---|---|---|
+| μP η* slope | 0.06 | 0.14 | −0.01 | 0.31 | 0.36 |
+| μP worst penalty | 0.0050 | 0.0028 | 0.0050 | 0.0038 | 0.0047 |
+| SP η* slope | −0.74 | −0.53 | −0.53 | −0.11 | −0.52 |
+| SP worst penalty | 0.0052 | 0.0061 | 0.0085 | 0.024 | 0.0047 |
+
+- Under μP every scale variant transfers within 0.005. η* is flattest for the frozen grid and the float auto scale; per-tensor and per-epoch scales drift upward.
+- Under SP every variant drifts down (∝ D^-0.5), as in FP32.
+
+![](plots/auto_lrexp/eta_star_vs_width_fixed4_auto.png)
+
+### Gradient, update and activation sizes vs width (`grad_scaling`)
+**Question.** Do the measured per-tensor sizes follow the scaling the parametrisations are derived from, and how do quantiser scales and code changes behave?
+
+**Setup.** Each arm is trained at the fixed η*(D=64), D = 32–2048, with `--diag`. Settings: FP32, fixed4 (frozen grid and auto), BitNet binary / ternary, HGQ.
+
+Measured slopes d log(quantity) / d log D, hidden layer 1, first 10 steps:
+
+| quantity | μP | SP | PyTorch default | u-μP | theory (μP / SP) |
+|---|---|---|---|---|---|
+| kernel gradient RMS (FP32) | −1.06 | −0.74 | −0.59 | −1.50 | −1 / −½ |
+| Adam update RMS (FP32) | −1.00 | −0.11 | −0.03 | −0.50 | −1 / 0 |
+| relative update \|ΔW\|/\|W\| (FP32) | −0.50 | +0.39 | +0.46 | −0.50 | −½ / +½ |
+| hidden activation RMS (FP32, epoch 5) | 0.01 | −0.23 | −0.27 | 0.02 | 0 / – |
+| codes changed per step (fixed4 frozen grid) | −0.96 | −0.13 | | −0.51 | |
+| codes changed per step (BitNet ternary) | −0.61 | +0.37 | +0.38 | −0.58 | |
+| BitNet scale β (ternary) | −0.49 | −0.49 | −0.49 | 0 (clamped at 0.992) | |
+
+- **The measurements match the theory.** μP keeps activations width-independent with relative updates ∝ D^-½. SP's relative update grows ∝ D^+½, and its activations shrink as η*(64) becomes too large at large D.
+- **Biases:** the bias relative update is width-independent for SP, μP and u-μP. Only the PyTorch default (bias init ∝ 1/√fan_in) grows.
+- **Code changes:** under μP the fraction of quantised codes that change per step falls ∝ D^-1, in the 4-bit frozen grid and in BitNet alike.
+  - The 4-bit frozen grid still transfers, because each code change carries the right size.
+  - BitNet does not; see the ablation below.
+- **u-μP's BitNet β is pinned at the Q1.7 maximum at every width:** the first sign of the clamp problem.
+
+Plots: `plots/grad_scaling/<setting>/{weights_vs_biases,activations,quantiser}_{early,epoch5}.png`; slopes in `plots/grad_scaling/slopes.csv`.
+
+![](plots/grad_scaling/bitnet_tern/quantiser_epoch5.png)
+
+### Width × depth jointly (`wd_grid`)
+**Question.** Does η* tuned at (D, L) = (64, 2) transfer to (1024, 32) when width and depth grow together?
+
+**Setup.** Residual MLP with D = 32–1024 and L = 1–32 residual blocks. Variants: SP and μP without depth scaling, and μP + depth-μP (branch multiplier and block LR × √(2/L)). FP32 and fixed4 frozen grid, seed 0, 2376 runs.
+
+| variant | worst penalty, FP32 | at (1024, 32), FP32 | worst penalty, fixed4 | at (1024, 32), fixed4 |
+|---|---|---|---|---|
+| μP + depth-μP | **0.002** | **0.0008** | **0.009** | **0.0002** |
+| μP, no depth scaling | 0.056 | 0.032 | 0.074 | 0.003 |
+| SP | 0.080 | 0.009 | 0.99 | 0.98 |
+
+- **μP + depth-μP transfers over the whole 6 × 6 grid** with a single LR tuned on the smallest model.
+- **μP without depth scaling** works across width but breaks at L = 32. Its FP32 optimum at L ≥ 16 lies above the LR grid (≥ 0.031), flagged "e" in the heatmap.
+- **SP:** FP32 holds until L = 32. At fixed4, deep wide SP nets fail at η*(64, 2): penalty 0.1–0.3 at L = 16 and ≈ 1 (divergence) at L = 32, for D ≥ 512.
+- **Cross-check with `v2_phase7_depth`:** the D = 128 cells give identical losses wherever the two LR grids overlap. The large η* differences come from grid-edge cells (the earlier sweep extended to η = 0.125) or from flat seed-0 curves.
+
+![](plots/width_depth/penalty_heatmap.png)
+
+### Why BitNet transfers worse under μP: ablation (`bitnet_ablate`)
+**Question.** In BitNet, SP and the PyTorch default keep η* roughly flat across width, while μP's η* grows ∝ D^0.8–0.95 and u-μP reaches a much worse loss (side-project section). Why?
+
+**Setup.** `bitnet_ablate`: 2430 runs on the same LR grid as `hgqbit_bitnet`. Seed 0 at all widths, seed 1 at D ≤ 128. New precisions in `hpt/bitnet.py`:
+- `_noact`: no per-sample absmax activation quantiser;
+- `_frozen`: β frozen at its expected initial value E|W|.
+
+`_float` (float β / bias) already existed. The sweep also adds the μP hidden-LR exponent γ ∈ {0, 0.25}.
+
+| hypothesis | test | binary | ternary | verdict |
+|---|---|---|---|---|
+| the activation absmax causes μP's drift | μP `_noact` | η* slope 0.95 → 0.79, penalty at 1024 0.050 → 0.052 | slope 0.78 → 0.73 | **no** |
+| u-μP fails at the Q1.7 clamp of β / bias | u-μP `_float` | loss at 1024: 0.719 → 0.678 | 0.702 → **0.643** (SP 0.638) | **yes**; without the clamp u-μP then drifts like μP (slope 0.75) |
+| SP / PyTorch are stable because β = mean\|W\| grows with the weights | `_frozen` | PyTorch default now drifts down (slope −0.67, penalty 0.009 → 0.060) | SP / PyTorch unchanged | **for binary** |
+| μP's hidden LR ∝ 1/D is too small for codes that flip on relative updates | μP, hidden LR ∝ (64/D)^γ | γ = 1: penalty at 1024 0.050, loss 0.660; γ = 0.25: 0.008, 0.644; **γ = 0: 0.004, 0.641** | γ = 1: 0.016, 0.643; **γ = 0: 0.0008, 0.638** (worst over D 0.005) | **yes** |
+
+Float β / bias leaves μP unchanged, so Q1.7 rounding only matters for u-μP.
+
+**Mechanism.** β = mean|W| makes a BitNet layer invariant to the scale of its latent weights. Codes change when a latent weight crosses a threshold at a fixed fraction of β, so what moves the network is the *relative* update.
+- μP's hidden LR ∝ 1/D (derived for float weights) makes that relative update shrink ∝ D^-½. Wide μP BitNet nets hardly train their hidden layers at the transferred LR, and η* has to grow with width.
+- SP-type hidden LRs give the right size of relative update. During training, β grows with the latent weights and caps the effective step, which is the stabiliser the `_frozen` ablation removes.
+- u-μP's unit-scale latents put β ≈ 0.8 against the Q1.7 maximum 0.992, so β and the biases saturate from the start.
+
+**Recommendation for BitNet.** Keep μP's init and readout, but give the hidden layers SP's width-independent Adam LR: `--arm mup --hidden-lr-exp 0`.
+- Ternary: it transfers as well as SP and the PyTorch default (worst penalty 0.005 vs 0.003 / 0.010).
+- Binary: penalty at D = 1024 is 0.004 vs 0.020 / 0.009 (γ = 0.25 has the lower worst case over all widths).
+- It reaches the best D = 1024 loss of any arm (binary 0.641 vs 0.645).
+
+For u-μP, apply the Q1.7 rounding to the effective scale (multiplier × β) instead of β.
+
+![](plots/bitnet_ablation/eta_star.png)
+
 ---
 
 ## Baseline: published performance on this dataset
