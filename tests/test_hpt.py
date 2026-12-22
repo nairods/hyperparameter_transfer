@@ -428,3 +428,27 @@ def test_derivations_rules_table_matches_code():
                        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_bitnet_ablation_precisions():
+    import math
+    import numpy as np
+    from hpt.bitnet import BitNetWeightQuantizer, expected_absmean
+    from hpt.model import build_mlp
+    m, info = build_mlp("mup", 64, precision="bitnet_tern_frozen", seed=0)
+    assert len(m.dense_layers) == 4
+    for l in m.dense_layers:
+        kq = l.kernel_quantizer
+        b = expected_absmean(l.rule.init_std, l.rule.dist)
+        assert abs(kq.frozen_beta - min(max(round(b * 128), 1) / 128, 1 - 1 / 128)) < 1e-12
+        w = l.kernel.numpy() * 3.0          # beta must not follow |W|
+        q = BitNetWeightQuantizer("tern", 7, b)(w).numpy()
+        a = np.abs(q)
+        assert np.allclose(a[a > 1e-4], kq.frozen_beta, atol=1e-5) and (a <= 1e-4).any()
+        assert l.input_quantizer is not None
+    m2 = build_mlp("mup", 64, precision="bitnet_bin_noact", seed=0)[0]
+    assert all(l.input_quantizer is None for l in m2.dense_layers)
+    m3 = build_mlp("mup", 64, precision="bitnet_bin", seed=0)[0]
+    assert all(l.kernel_quantizer.frozen_beta is None and l.input_quantizer is not None
+               for l in m3.dense_layers)
+    assert math.isclose(expected_absmean(1.0), math.sqrt(2 / math.pi))

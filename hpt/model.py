@@ -84,7 +84,7 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
         ref_fan_in = fan_in if role == "input" else d_base
         ref_rule = get_tensor_rule(arm, role, ref_fan_in, fan_out if role == "output" else d_base,
                                    d_base, d_base, umup_input_lr)
-        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, None)
+        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, None, rule=rule)
         layers.append(ScaledQDense(fan_out, rule, kq, bq, role=role, seed=seed * 1000 + i,
                                    name=f"dense_{i}_{role}"))
         info.append({"role": role, "fan_in": fan_in, "fan_out": fan_out, **rule.as_dict(),
@@ -141,7 +141,7 @@ def build_mlp(arm, width, depth=3, precision="fp32", scale_mode="latent", d_base
             arm, width, depth, d_base, hidden_dims, n_in, n_out, umup_input_lr, readout_zero_init,
             mup_readout, hidden_lr_exp)):
         lc = None if calib is None else calib[i]
-        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc)
+        kq, bq = layer_quantizers(precision, role, scale_mode, ref_rule.init_std, lc, rule=rule)
         if role != "output":
             act_qs.append(act_quantizer(precision, None if lc is None else lc.get("acts")))
         layers.append(ScaledQDense(fan_out, rule, kq, bq if use_bias else None, role=role,

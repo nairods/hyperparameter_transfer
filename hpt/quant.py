@@ -181,7 +181,7 @@ class ActQuantizer:
         return {"bits": self.bits, "s": self.s}
 
 
-def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None):
+def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None, rule=None):
     """(kernel_quantizer, bias_quantizer) for one layer; None means full precision.
 
     calib: optional dict with the trained base-width FP32 layer ("kernel", "bias" arrays). If given,
@@ -191,7 +191,7 @@ def layer_quantizers(precision, role, scale_mode, sigma_ref, calib=None):
     if precision == "fp32":
         return None, None
     if is_bitnet(precision):   # BitNet (absmean weights, Q1.7 beta and bias), all roles
-        return bitnet_layer_quantizers(precision)
+        return bitnet_layer_quantizers(precision, rule)   # rule: only for *_frozen
     wsamp = None if calib is None else calib["kernel"]
     if calib is not None and calib.get("rule") == "max" and precision not in ("ternary", "binary"):
         # no-overflow rule: smallest power of two covering the largest trained weight

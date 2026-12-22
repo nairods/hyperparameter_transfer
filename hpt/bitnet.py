@@ -11,7 +11,16 @@ everywhere (identity gradient, as `w + (q(w) - w).detach()` in torch).
 In hpt the layer is y = multiplier * (Q_in(x) @ Q_w(W)) + Q_b(b), so muP/u-muP multipliers and LR
 rules apply unchanged. Note: beta = mean|W| follows the stored scale, so there is no frozen grid
 for the weights; only beta's Q1.7 rounding (step 2^-7) is width-sensitive.
+
+Ablation precisions (why do SP / std transfer better than muP in BitNet?):
+  bitnet_*_noact   no per-sample absmax input quantiser (layer inputs in float)
+  bitnet_*_frozen  beta frozen at its expected init value E|W| (sigma*sqrt(2/pi) normal,
+                   sigma*sqrt(3)/2 uniform), Q1.7-rounded: the codes keep thresholds at fixed latent
+                   positions, as a QKeras-style frozen grid, instead of following |W|. Binary codes
+                   sign(W - mean W) never depend on beta, so there only the output scale is frozen.
 """
+import math
+
 import tensorflow as tf
 
 EPS = 1e-8
@@ -40,14 +49,22 @@ class FixedPointQ:
 
 
 class BitNetWeightQuantizer:
-    def __init__(self, kind, frac_bits=7):
+    def __init__(self, kind, frac_bits=7, frozen_beta=None):
         if kind not in ("bin", "tern"):
             raise ValueError(kind)
         self.kind = kind
         self.beta_q = FixedPointQ(frac_bits) if frac_bits is not None else None
         self.s = None          # no fixed grid (beta follows the weights)
+        self.frozen_beta = None
+        if frozen_beta is not None:
+            b = float(frozen_beta)
+            if self.beta_q is not None:   # Q1.f, at least one step
+                b = min(max(round(b / self.beta_q.s), 1) * self.beta_q.s, self.beta_q.max_val)
+            self.frozen_beta = b
 
     def _beta(self, w):
+        if self.frozen_beta is not None:
+            return tf.constant(self.frozen_beta, w.dtype)
         beta = tf.maximum(tf.reduce_mean(tf.abs(w)), EPS)
         return self.beta_q.quantize(beta) if self.beta_q is not None else beta
 
@@ -65,7 +82,7 @@ class BitNetWeightQuantizer:
         return self._codes(w)[0]
 
     def describe(self):
-        return {"kind": f"bitnet_{self.kind}",
+        return {"kind": f"bitnet_{self.kind}", "frozen_beta": self.frozen_beta,
                 "beta_frac_bits": None if self.beta_q is None else self.beta_q.frac_bits}
 
 
@@ -92,6 +109,10 @@ PRECISIONS = {
     "bitnet_tern": ("tern", 8, 7),
     "bitnet_bin_float": ("bin", 8, None),     # float beta/bias (frac_bits=None)
     "bitnet_tern_float": ("tern", 8, None),
+    "bitnet_bin_noact": ("bin", None, 7),     # ablation: no input quantiser
+    "bitnet_tern_noact": ("tern", None, 7),
+    "bitnet_bin_frozen": ("bin", 8, 7),       # ablation: beta frozen at E|W| at init
+    "bitnet_tern_frozen": ("tern", 8, 7),
 }
 
 
@@ -99,10 +120,20 @@ def is_bitnet(precision):
     return precision in PRECISIONS
 
 
-def layer_quantizers(precision):
+def expected_absmean(init_std, dist="normal"):
+    return init_std * (math.sqrt(3.0) / 2.0 if dist == "uniform" else math.sqrt(2.0 / math.pi))
+
+
+def layer_quantizers(precision, rule=None):
     kind, _, frac = PRECISIONS[precision]
-    return BitNetWeightQuantizer(kind, frac), (FixedPointQ(frac) if frac is not None else None)
+    frozen = None
+    if precision.endswith("_frozen"):
+        if rule is None:
+            raise ValueError("bitnet *_frozen needs the layer's TensorRule")
+        frozen = expected_absmean(rule.init_std, rule.dist)
+    return BitNetWeightQuantizer(kind, frac, frozen), (FixedPointQ(frac) if frac is not None else None)
 
 
 def input_quantizer(precision):
-    return BitNetInputQuantizer(PRECISIONS[precision][1])
+    bits = PRECISIONS[precision][1]
+    return BitNetInputQuantizer(bits) if bits is not None else None

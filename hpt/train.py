@@ -437,7 +437,10 @@ def main(argv=None):
         (result["test_loss"], result["test_acc"], result["test_auc"],
          result["test_auc_per_class"]) = evaluate(d["X_test"], d["y_test"], with_auc=True)
 
-    os.makedirs(out_dir, exist_ok=True)
+    try:   # EOS: exist_ok can still raise when several jobs create the directory at once
+        os.makedirs(out_dir, exist_ok=True)
+    except FileExistsError:
+        pass
     tmp = out_path + f".tmp{os.getpid()}"
     with open(tmp, "w") as f:
         json.dump(result, f, allow_nan=True)

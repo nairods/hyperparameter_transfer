@@ -1,0 +1,470 @@
+{
+ "sweep": "bitnet_ablate",
+ "_comment": "Why do SP/std BitNet transfer better than muP? Ablations at the hgqbit_bitnet eta grid: _noact (no per-sample absmax input quantiser), _frozen (beta frozen at E|W| at init), _float (float beta/bias, no Q1.7 clamp; u-muP), and muP with hidden LR exponent gamma in {0, 0.25} (0.5/0.75 in auto_lrexp). Seed 0 at all widths, seed 1 at D<=128.",
+ "grid": {
+  "arm": [
+   "mup"
+  ],
+  "width": [
+   32,
+   64,
+   128,
+   256,
+   512,
+   1024
+  ],
+  "precision": [
+   "bitnet_bin_noact",
+   "bitnet_tern_noact"
+  ],
+  "scale_mode": [
+   "latent"
+  ],
+  "seed": [
+   0
+  ]
+ },
+ "eta0": {
+  "mup": {
+   "center": 0.0078125,
+   "k_min": -10,
+   "k_max": 4,
+   "step": 0.5
+  }
+ },
+ "fixed": {
+  "epochs": 15
+ },
+ "extra_grids": [
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_noact",
+     "bitnet_tern_noact"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -10,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "sp"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin_noact",
+     "bitnet_tern_noact"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ]
+   },
+   "eta0": {
+    "sp": {
+     "center": 0.0078125,
+     "k_min": -12,
+     "k_max": 0,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "sp"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_noact",
+     "bitnet_tern_noact"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "sp": {
+     "center": 0.0078125,
+     "k_min": -12,
+     "k_max": 0,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin_frozen",
+     "bitnet_tern_frozen"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -10,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_frozen",
+     "bitnet_tern_frozen"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -10,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "sp",
+     "std_torch"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin_frozen",
+     "bitnet_tern_frozen"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ]
+   },
+   "eta0": {
+    "sp": {
+     "center": 0.0078125,
+     "k_min": -14,
+     "k_max": 0,
+     "step": 0.5
+    },
+    "std_torch": {
+     "center": 0.0078125,
+     "k_min": -14,
+     "k_max": 0,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "sp",
+     "std_torch"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_frozen",
+     "bitnet_tern_frozen"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "sp": {
+     "center": 0.0078125,
+     "k_min": -14,
+     "k_max": 0,
+     "step": 0.5
+    },
+    "std_torch": {
+     "center": 0.0078125,
+     "k_min": -14,
+     "k_max": 0,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "umup"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin_float",
+     "bitnet_tern_float"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ]
+   },
+   "eta0": {
+    "umup": {
+     "center": 0.25,
+     "k_min": -12,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "umup"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_float",
+     "bitnet_tern_float"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "umup": {
+     "center": 0.25,
+     "k_min": -12,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin_float",
+     "bitnet_tern_float"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -10,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin_float",
+     "bitnet_tern_float"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -10,
+     "k_max": 4,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128,
+     256,
+     512,
+     1024
+    ],
+    "precision": [
+     "bitnet_bin",
+     "bitnet_tern"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     0
+    ],
+    "hidden_lr_exp": [
+     0.0,
+     0.25
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -12,
+     "k_max": 2,
+     "step": 0.5
+    }
+   }
+  },
+  {
+   "grid": {
+    "arm": [
+     "mup"
+    ],
+    "width": [
+     32,
+     64,
+     128
+    ],
+    "precision": [
+     "bitnet_bin",
+     "bitnet_tern"
+    ],
+    "scale_mode": [
+     "latent"
+    ],
+    "seed": [
+     1
+    ],
+    "hidden_lr_exp": [
+     0.0,
+     0.25
+    ]
+   },
+   "eta0": {
+    "mup": {
+     "center": 0.0078125,
+     "k_min": -12,
+     "k_max": 2,
+     "step": 0.5
+    }
+   }
+  }
+ ]
+}
