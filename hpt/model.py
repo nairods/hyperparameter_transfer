@@ -16,6 +16,7 @@ Example:
     model, info = build_mlp("mup", width=256, precision="fixed4", scale_mode="latent")
     logits, pre_activations = model(x, return_hidden=True)
 """
+import dataclasses
 import math
 
 import tensorflow as tf
@@ -31,6 +32,8 @@ class MLP(tf.keras.Model):
     act_qs: one activation quantiser per hidden layer (None -> plain ReLU).
     call(x, return_hidden=True) returns (logits, [z_1, ..., z_L]) with the pre-activations of every
     layer (after the optional RMS norm), used by diagnostics, coordinate checks and calibration.
+    call(x, return_hidden=True, return_dense_outputs=True) adds the raw dense-layer outputs (before
+    the norm; the same tensors as z_i without norm): diagnostics take dL/dz at the layer output there.
 
     norm="rms": non-trainable RMS normalisation (unit RMS per sample) of every non-output
     pre-activation, before the activation (u-muP paper prerequisite: normalisation without
@@ -52,16 +55,19 @@ class MLP(tf.keras.Model):
         of call(x, return_hidden=True) (before any BitNet input quantiser; used by diagnostics)."""
         return [x] + [self._act(z, i) for i, z in enumerate(hidden[:-1])]
 
-    def call(self, x, return_hidden=False):
-        pre_activations = []
+    def call(self, x, return_hidden=False, return_dense_outputs=False):
+        pre_activations, dense_outputs = [], []
         h = x
         last_index = len(self.dense_layers) - 1
         for i, layer in enumerate(self.dense_layers):
             z = layer(h)
+            dense_outputs.append(z)
             if self.norm == "rms" and i < last_index:
                 z = z * tf.math.rsqrt(tf.reduce_mean(tf.square(z), axis=-1, keepdims=True) + 1e-6)
             pre_activations.append(z)
             h = self._act(z, i) if i < last_index else z     # the readout has no activation
+        if return_dense_outputs:
+            return h, pre_activations, dense_outputs
         return (h, pre_activations) if return_hidden else h
 
 
@@ -121,7 +127,6 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
     Not implemented here (hpt.train rejects them for --arch resmlp): calibrated quantiser ranges
     (range_mode calib), RMS norm, layers without bias, tapered hidden_dims.
     """
-    from .parametrization import TensorRule
     # depth-muP factor a_L: L branches of size a_L add up to sqrt(L) * a_L at init and L * a_L^2 in
     # training (the block LR is scaled too), so a_L = sqrt(L_base / L) keeps both depth-independent
     depth_factor = math.sqrt(depth_base / depth) if depth_scaling == "sqrt" else 1.0
@@ -131,8 +136,9 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
         rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr,
                                readout_zero_init, mup_readout=mup_readout, hidden_lr_exp=hidden_lr_exp)
         if role == "hidden" and depth_factor != 1.0:   # depth-muP: LR of block weights x sqrt(L_base/L)
-            rule = TensorRule(rule.init_std, rule.multiplier, rule.lr_mult * depth_factor,
-                              rule.bias_lr_mult * depth_factor)
+            # dataclasses.replace keeps every other field (init distribution, bias init) of the arm
+            rule = dataclasses.replace(rule, lr_mult=rule.lr_mult * depth_factor,
+                                       bias_lr_mult=rule.bias_lr_mult * depth_factor)
         # the same tensor at the base width: its init std fixes the frozen ("latent") quantiser grid
         ref_fan_in = fan_in if role == "input" else d_base
         ref_rule = get_tensor_rule(arm, role, ref_fan_in, fan_out if role == "output" else d_base,
@@ -150,6 +156,9 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
     act_qs = [act_quantizer(precision, None, latent_scale) for _ in range(depth + 1)]
     model = ResMLP(layers, act_qs, depth_factor)
     model.build((None, n_in))
+    # auto_epoch scales must exist before the compiled train step is traced (as in build_mlp);
+    # otherwise the traced graph keeps the live auto scale for the whole run
+    refresh_epoch_scales(model)
     return model, info
 
 

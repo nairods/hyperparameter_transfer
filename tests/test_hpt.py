@@ -710,6 +710,58 @@ def test_short_run_transition_window_and_coord_check_options(tmp_path):
         eta_per_arm(["mup", "mup_u"])
 
 
+def test_resmlp_depth_scaling_keeps_init_details():
+    """--arch resmlp --depth-scaling sqrt scales the block LRs but keeps the arm's init distribution
+    and bias init (PyTorch default: uniform kernel and bias)."""
+    from hpt.model import build_resmlp
+    model, info = build_resmlp("std_torch", 64, depth=4, precision="fp32", depth_scaling="sqrt")
+    plain = get_tensor_rule("std_torch", "hidden", 64, 64, 64)
+    for layer, layer_info in zip(model.dense_layers[1:-1], info[1:-1]):
+        assert layer_info["dist"] == "uniform" and layer_info["bias_init_std"] == pytest.approx(plain.bias_init_std)
+        assert layer_info["lr_mult"] == pytest.approx(plain.lr_mult * math.sqrt(2 / 4))
+        bound = math.sqrt(3) * plain.init_std            # uniform with std sigma lies in +-sqrt(3) sigma
+        assert np.abs(layer.kernel.numpy()).max() <= bound * (1 + 1e-6)
+        assert np.abs(layer.bias.numpy()).max() > 0
+
+
+def test_resmlp_auto_epoch_scales_set_at_build():
+    """--arch resmlp --scale-mode auto_epoch: the per-epoch scales exist right after build (as in
+    build_mlp), so the compiled train step uses the frozen scale, not the live auto scale."""
+    from hpt.model import build_resmlp
+    model, _ = build_resmlp("mup", 32, depth=2, precision="fixed4", scale_mode="auto_epoch")
+    quantizers = [layer.kernel_quantizer for layer in model.dense_layers
+                  if getattr(layer.kernel_quantizer, "scale_mode", None) == "auto_epoch"]
+    assert quantizers
+    for layer in model.dense_layers:
+        quantizer = layer.kernel_quantizer
+        if quantizer in quantizers:
+            assert quantizer.epoch_scale is not None
+            np.testing.assert_array_equal(quantizer(layer.kernel).numpy(),
+                                          quantizer._frozen(layer.kernel)[0].numpy())
+
+
+def test_diag_gradients_include_rms_norm():
+    """With --norm rms, --diag's dL/dz is taken at the raw dense output (before the norm), not at the
+    normalised z; without norm nothing changes."""
+    from hpt.diagnostics import make_diag_step, rms
+    x = tf.random.normal((128, 16), seed=3)
+    y = tf.constant(np.arange(128) % 5, tf.int64)
+    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
+    model, _ = build_mlp("mup", 32, precision="fp32", norm="rms")
+    with tf.GradientTape(persistent=True) as tape:
+        logits, normalised, raw = model(x, return_hidden=True, return_dense_outputs=True)
+        loss = loss_fn(y, logits)
+    expected = [rms(g.numpy()) for g in tape.gradient(loss, raw)]
+    post_norm = [rms(g.numpy()) for g in tape.gradient(loss, normalised)]
+    assert not np.allclose(expected[:-1], post_norm[:-1], rtol=1e-3)   # the norm's Jacobian matters
+    group_list = [(tf.keras.optimizers.Adam(1e-3), 1e-3, model.trainable_variables)]
+    _, record = make_diag_step(model, group_list, loss_fn, False, 0.0, [])(x, y, tf.constant(1.0))
+    assert [layer_stats["grad_pre_rms"] for layer_stats in record["layers"]] == pytest.approx(expected, rel=1e-5)
+    plain, _ = build_mlp("mup", 32, precision="fp32")
+    _, plain_hidden, plain_raw = plain(x, return_hidden=True, return_dense_outputs=True)
+    assert all(a is b for a, b in zip(plain_hidden, plain_raw))      # no norm: the same tensors
+
+
 # ---- bug fixes: HLS ----
 
 class _FakePrecision:

@@ -83,6 +83,9 @@ def make_diag_step(model, group_list, loss_fn, hgq, weight_decay, kernels):
     var_meta = [(var_kind(v), var_layer(v, dense_layers)) for v in all_vars]
     # MLP / ResMLP (hidden = dense-layer outputs, layer inputs from model.layer_inputs); HGQMLP has none
     has_act = hasattr(model, "layer_inputs")
+    # with an RMS norm the MLP's hidden list holds the normalised z; dL/dz is taken at the raw dense
+    # output instead, so that the gradients include the norm's Jacobian
+    rms_norm = getattr(model, "norm", "none") == "rms"
 
     def step(x, y, lr_factor_t):
         for opt, base_lr, _ in group_list:
@@ -92,13 +95,19 @@ def make_diag_step(model, group_list, loss_fn, hgq, weight_decay, kernels):
         codes_before = [layer.kernel_codes().numpy() if layer.kernel_quantizer is not None else None
                         for layer in dense_layers]
         with tf.GradientTape() as tape:
-            logits, hidden = (model(x, training=True, return_hidden=True) if hgq
-                              else model(x, return_hidden=True))
+            if hgq:
+                logits, hidden = model(x, training=True, return_hidden=True)
+                grad_targets = hidden
+            elif rms_norm:
+                logits, hidden, grad_targets = model(x, return_hidden=True, return_dense_outputs=True)
+            else:
+                logits, hidden = model(x, return_hidden=True)
+                grad_targets = hidden
             loss = loss_fn(y, logits)
             if hgq and model.losses:
                 loss = loss + tf.add_n(model.losses)
-        # gradients w.r.t. the variables and, in the same pass, w.r.t. the hidden tensors
-        grads = tape.gradient(loss, all_vars + list(hidden))
+        # gradients w.r.t. the variables and, in the same pass, w.r.t. the layer outputs
+        grads = tape.gradient(loss, all_vars + list(grad_targets))
         g_vars, g_hidden = grads[:len(all_vars)], grads[len(all_vars):]
         offset = 0
         for opt, _, vs in group_list:

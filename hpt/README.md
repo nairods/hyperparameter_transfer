@@ -30,7 +30,11 @@ depth-μP, `ResMLP`) return `(model, layer_info)`. `model(x, return_hidden=True)
 layer's pre-activations, and `model.layer_inputs(x, hidden)` the true input of every dense layer
 (for `ResMLP` the activation of the residual stream). `build_resmlp` does not implement calibrated
 ranges, `--norm rms`, `--no-bias` or `--hidden-dims`; `hpt.train` rejects these with `--arch resmlp`
-(and `--precision hgq`, which only builds plain MLPs).
+(and `--precision hgq`, which only builds plain MLPs). Depth-μP (`--depth-scaling sqrt`) only rescales
+the block LRs and keeps the arm's init distribution and bias init; `auto_epoch` scales are computed
+at build in both builders, before the compiled train step is traced. With `--norm rms`,
+`model(x, return_hidden=True, return_dense_outputs=True)` also returns the raw dense outputs (before
+the norm).
 
 **`quant.py`** — quantiser configuration. `layer_quantizers(precision, role, scale_mode, sigma_ref,
 …)` returns the kernel and bias quantisers of one layer, `act_quantizer` the quantised ReLU,
@@ -57,7 +61,8 @@ and `build_model`, which the sweep generators, analysis scripts and HLS tools im
 **`diagnostics.py`** — `--diag`: an eager training step that additionally records per-variable
 gradient / update sizes and per-layer activation sizes (of the true layer inputs, also for
 `--arch resmlp`), quantiser scales and code-flip fractions at a few diagnostic steps (stored in
-`history["diag"]`).
+`history["diag"]`). Gradients dL/dz are taken at the raw dense output, so with `--norm rms` they
+include the norm's Jacobian.
 
 **`coord_check.py`** — coordinate checks (`python -m hpt.coord_check`): per-layer RMS of Δz, ΔW and
 gradients vs width over the first Adam steps, one figure per metric in `plots/coord_check_v2/`.
