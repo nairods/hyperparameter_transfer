@@ -35,8 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hpt.train import CONFIG_KEYS, parse_args, run_id  # noqa: E402
 from sweeps.make_sweep import PROJECT, to_cli, write_jobs  # noqa: E402
 
-MAIN = "/eos/home-d/dsloot/hyperparameter_transfer/results"
-RESULT_ROOTS = (MAIN, "/eos/home-d/dsloot/hpt_side/results")   # side-project raw JSONs live in hpt_side
+MAIN = os.path.join(PROJECT, "results")
+RESULT_ROOTS = (MAIN,)
 WIDTHS = [32, 64, 128, 256, 512, 1024]
 SEEDS = [0, 1, 2]
 BENCH = {"hidden_dims": "64,32,32", "task": "qg_vs_wzt", "schedule": "constant", "epochs": 20,

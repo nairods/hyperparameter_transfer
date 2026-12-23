@@ -73,7 +73,8 @@ def load_trained(result_json, weights=None):
         stored config), the Keras model with the trained weights, and the parsed result dict.
     """
     from .train import build_model, parse_args
-    result = json.load(open(result_json))
+    with open(result_json) as f:
+        result = json.load(f)
     config = result["config"]
     # parse_args needs the required flags; every other stored config value is then copied over
     args = parse_args(["--arm", config["arm"], "--width", str(config["width"]),
@@ -86,6 +87,11 @@ def load_trained(result_json, weights=None):
     n_out = 1 if args.task != "multiclass" else 5
     model, _ = build_model(args, n_out)
     path = weights or result.get("model_saved")
+    if not weights and path and not os.path.exists(path):
+        # result folders may have moved since training: use models/<file> next to the result JSON
+        moved = os.path.join(os.path.dirname(os.path.abspath(result_json)), "models", os.path.basename(path))
+        if os.path.exists(moved):
+            path = moved
     # HGQ models wrap the Keras model whose weights were saved
     (model.inner if args.precision == "hgq" else model).load_weights(path)
     return args, model, result

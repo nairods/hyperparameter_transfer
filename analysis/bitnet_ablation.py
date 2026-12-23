@@ -44,13 +44,13 @@ from . import style  # noqa: E402
 from .analyze import PROJECT_DIR, optimum_table  # noqa: E402
 
 OUT = os.path.join(PROJECT_DIR, "plots", "bitnet_ablation")
-# raw result folders; the side-project baseline lives in its own worktree, with a CSV copy in main
+# raw result folders; without raw JSONs the side-project baseline falls back to its summary CSV
 SOURCES = {
     "bitnet_ablate": os.path.join(PROJECT_DIR, "results", "bitnet_ablate"),
     "auto_lrexp": os.path.join(PROJECT_DIR, "results", "auto_lrexp"),
-    "hgqbit_bitnet": "/eos/home-d/dsloot/hpt_side/results/hgqbit_bitnet",
+    "hgqbit_bitnet": os.path.join(PROJECT_DIR, "results", "hgqbit_bitnet"),
 }
-BASELINE_CSV = "/eos/home-d/dsloot/hyperparameter_transfer/results/hgqbit_bitnet.csv"
+BASELINE_CSV = os.path.join(PROJECT_DIR, "results", "hgqbit_bitnet.csv")
 BASE_WIDTH = 64
 PRECISIONS = ["bin", "tern"]
 ARM_COLOR = {"sp": style.CATEGORICAL[0], "mup": style.CATEGORICAL[1], "umup": style.CATEGORICAL[2],

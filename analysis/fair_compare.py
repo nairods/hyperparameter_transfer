@@ -45,8 +45,7 @@ from . import style
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULT_ROOTS = [os.path.join(PROJECT_DIR, "results"),
-                "/eos/home-d/dsloot/hyperparameter_transfer/results",
-                "/eos/home-d/dsloot/hpt_side/results"]
+                "/eos/home-d/dsloot/hyperparameter_transfer/results"]
 # sweeps re-analysed (raw JSONs needed)
 SOURCES = ["v2_phase1_fp32", "std_fp32", "v2_phase2_fixed", "v2_phase3_precision", "v2_phase4_extreme",
            "hgqbit_bitnet", "hgqbit_hgq"]
