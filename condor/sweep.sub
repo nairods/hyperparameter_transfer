@@ -4,7 +4,8 @@
 # "queue ... from" statement at the bottom.
 universe       = vanilla
 executable     = $(LOGDIR)/run.sh
-# site.env lands in the job's scratch directory next to run.sh, which sources it
+# site.env lands in the job's scratch directory next to run.sh, which sources it (submit.sh stops
+# early if condor/site.env does not exist)
 transfer_input_files = $(LOGDIR)/site.env
 arguments      = $(args)
 output         = $(LOGDIR)/$(ClusterId).$(ProcId).out

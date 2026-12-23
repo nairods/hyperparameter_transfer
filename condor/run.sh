@@ -10,7 +10,9 @@
 #   run.sh --chunk /path/to/sweeps/chunks/<sweep>/NNNN.txt   run every command line of a chunk file
 #   run.sh --arm mup --width 256 --eta0 0.008 ...           run a single hpt.train configuration
 #   run.sh --module hpt.hls_eval --result ... --out-dir ... run another module (see sweeps/make_hls_eval.py)
-# Each chunk line has the form of the single-run arguments (optionally starting with --module).
+# Each chunk line has the form of the single-run arguments (optionally starting with --module): it is
+# split into arguments at spaces / tabs only (no quoting, no glob expansion), so an argument cannot
+# contain whitespace.
 #
 # What happens on the worker node:
 #   1. source site.env (transferred by condor into the job's working directory)
@@ -55,8 +57,9 @@ run_one() {  # run_one [--module <python module>] <module arguments...>; up to 3
   # with the same env set-up; it must be the first token of the line
   if [ "$1" = "--module" ]; then module=$2; shift 2; fi
   for attempt in 1 2 3; do
-    # --data points the module at the local copy of the dataset instead of data/ on EOS
-    python -m "$module" "$@" --data "$SCRATCH_DIR/jets_hlf.npz" && return 0
+    # --data points the module at the local copy of the dataset instead of data/ on EOS; stdin from
+    # /dev/null so that nothing the module runs can read (and consume) the chunk file of the loop below
+    python -m "$module" "$@" --data "$SCRATCH_DIR/jets_hlf.npz" < /dev/null && return 0
     echo "attempt $attempt failed for: $*" >&2
     sleep $((30 + RANDOM % 60))
   done
@@ -66,11 +69,12 @@ if [ "$1" = "--chunk" ]; then
   # work on a local copy of the chunk file (it lives on EOS and may be regenerated meanwhile)
   cp "$2" "$SCRATCH_DIR/chunk.txt" || exit 1
   n_failed=0
-  while read -r line; do
-    [ -z "$line" ] && continue
-    # $line is deliberately unquoted: it must be split into separate arguments
-    # shellcheck disable=SC2086
-    run_one $line || n_failed=$((n_failed + 1))
+  set -f   # no pathname expansion anywhere below (the array expansion is quoted anyway)
+  # one run per line: read -a splits the line at spaces / tabs (default IFS) into an array, without
+  # glob expansion; blank lines give an empty array and are skipped
+  while read -r -a run_args; do
+    [ "${#run_args[@]}" -eq 0 ] && continue
+    run_one "${run_args[@]}" || n_failed=$((n_failed + 1))
   done < "$SCRATCH_DIR/chunk.txt"
   echo "end $(date), failed runs: $n_failed"
   [ "$n_failed" = "0" ] || exit 1

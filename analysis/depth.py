@@ -43,7 +43,8 @@ def penalty_table(df, opt):
     """Cost of reusing the eta* tuned at SOURCE_DEPTH at every other depth.
 
     Returns one row per (variant_name, precision, depth) with columns penalty (seed-mean loss at the grid
-    LR nearest to eta*(L=SOURCE_DEPTH) minus the best grid loss at that depth) and best_loss.
+    LR nearest to eta*(L=SOURCE_DEPTH) minus the best grid loss at that depth; NaN if eta*(L=SOURCE_DEPTH)
+    is NaN) and best_loss.
     """
     rows = []
     for (variant_name, prec), group in df.groupby(["variant_name", "precision"]):
@@ -54,10 +55,13 @@ def penalty_table(df, opt):
         means = group.groupby(["depth", "eta0"])["final_val_loss"].mean().reset_index()
         for depth, depth_means in means.groupby("depth"):
             etas = depth_means.eta0.values
-            nearest_eta = etas[np.argmin(np.abs(np.log2(etas) - np.log2(eta_src)))]
+            penalty = np.nan   # a NaN eta_src would make argmin pick the smallest LR
+            if np.isfinite(eta_src):
+                nearest_eta = etas[np.argmin(np.abs(np.log2(etas) - np.log2(eta_src)))]
+                penalty = (depth_means[depth_means.eta0 == nearest_eta]["final_val_loss"].iloc[0]
+                           - depth_means["final_val_loss"].min())
             rows.append({"variant_name": variant_name, "precision": prec, "depth": depth,
-                         "penalty": (depth_means[depth_means.eta0 == nearest_eta]["final_val_loss"].iloc[0]
-                                     - depth_means["final_val_loss"].min()),
+                         "penalty": penalty,
                          "best_loss": depth_means["final_val_loss"].min()})
     return pd.DataFrame(rows)
 
@@ -124,6 +128,7 @@ def main():
     for kind in ("eta_star", "penalty", "best_loss"):
         fig, axes = plt.subplots(1, len(precs), figsize=(5.2 * len(precs), 3.7), squeeze=False)
         for ax, prec in zip(axes[0], precs):
+            has_finite = False   # a panel without finite penalties cannot take the log x axis + axhline
             for arm, scaling in VARIANTS:
                 variant_name = f"{arm}_{scaling}"
                 if kind == "eta_star":
@@ -144,11 +149,14 @@ def main():
                 else:
                     variant_penalties = penalties[(penalties.variant_name == variant_name)
                                                   & (penalties.precision == prec)].sort_values("depth")
+                    if len(variant_penalties) and variant_penalties[kind].isna().all():
+                        continue   # e.g. eta*(L=2) is NaN: an all-NaN line breaks the log axis
+                    has_finite = has_finite or bool(variant_penalties[kind].notna().any())
                     ax.plot(variant_penalties.depth, variant_penalties[kind], marker="o",
                             color=variant_color[variant_name], label=variant_label[variant_name])
                     ax.set_ylabel("val-loss penalty using $\\eta^*(L=2)$" if kind == "penalty"
                                   else "best val loss over the LR grid")
-            if kind == "penalty":
+            if kind == "penalty" and has_finite:
                 ax.axhline(0.002, color="#52514e", lw=0.8, ls=":")
             ax.set_xscale("log", base=2)
             ax.set_xlabel("number of residual blocks L")

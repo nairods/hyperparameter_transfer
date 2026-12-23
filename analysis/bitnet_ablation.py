@@ -23,6 +23,9 @@ Outputs (plots/bitnet_ablation/):
   best_loss.png      best val loss vs D
   optima.csv, penalties.csv, summary.json (slopes d log2 eta* / d log2 D, penalties, best losses)
 
+Needs the raw run JSONs of bitnet_ablate and auto_lrexp (not in git). Without them (a fresh clone) the
+script stops with a message; the committed plots/bitnet_ablation/*.csv hold its results.
+
 python -m analysis.bitnet_ablation
 """
 import glob
@@ -87,7 +90,15 @@ def _load_json_dir(path, sweep):
 
 
 def load():
-    """One row per run with a `variant` key such as 'noact:mup' or 'gamma0.5:mup', and `prec` bin/tern."""
+    """One row per run with a `variant` key such as 'noact:mup' or 'gamma0.5:mup', and `prec` bin/tern.
+
+    Raises FileNotFoundError if results/bitnet_ablate/ or results/auto_lrexp/ is missing.
+    """
+    missing = [SOURCES[s] for s in ("bitnet_ablate", "auto_lrexp") if not os.path.isdir(SOURCES[s])]
+    if missing:
+        raise FileNotFoundError(
+            f"raw run JSONs not found: {', '.join(missing)} (not in git). The results of this script are "
+            f"committed in {os.path.join(OUT, '*.csv')} (optima.csv, penalties.csv, summary.csv).")
     parts = [_load_json_dir(SOURCES["bitnet_ablate"], "bitnet_ablate")]
     lrexp = _load_json_dir(SOURCES["auto_lrexp"], "auto_lrexp")
     parts.append(lrexp[lrexp.precision.str.startswith("bitnet")])
@@ -181,8 +192,12 @@ def plot(table, column, ylabel, fname, log_y):
 
 def main():
     style.apply()
+    try:
+        df = load()
+    except FileNotFoundError as err:
+        print(err)
+        return
     os.makedirs(OUT, exist_ok=True)
-    df = load()
     opt = optima(df)
     pen = penalties(df, opt)
     opt.to_csv(os.path.join(OUT, "optima.csv"), index=False)

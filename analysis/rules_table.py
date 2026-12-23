@@ -53,7 +53,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
-    doc = open(DOC).read()
+    with open(DOC) as f:
+        doc = f.read()
     # character range of the current table, strictly between the two markers
     i, j = doc.index(START) + len(START), doc.index(END)
     new = "\n" + table() + "\n"

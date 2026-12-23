@@ -27,7 +27,10 @@ bias variables with a `lr_mult` attribute, which the trainer reads to build the 
 also returns each layer's rule at the base width, `ref_rule`, which fixes the frozen quantiser grid).
 `build_mlp` (plain / tapered MLP, `MLP`) and `build_resmlp` (pre-activation residual MLP with optional
 depth-μP, `ResMLP`) return `(model, layer_info)`. `model(x, return_hidden=True)` also returns every
-layer's pre-activations.
+layer's pre-activations, and `model.layer_inputs(x, hidden)` the true input of every dense layer
+(for `ResMLP` the activation of the residual stream). `build_resmlp` does not implement calibrated
+ranges, `--norm rms`, `--no-bias` or `--hidden-dims`; `hpt.train` rejects these with `--arch resmlp`
+(and `--precision hgq`, which only builds plain MLPs).
 
 **`quant.py`** — quantiser configuration. `layer_quantizers(precision, role, scale_mode, sigma_ref,
 …)` returns the kernel and bias quantisers of one layer, `act_quantizer` the quantised ReLU,
@@ -37,8 +40,8 @@ as `s * Q(W / s)` with a frozen power-of-two scale (`scale_mode latent`) or QKer
 codes for transition rates.
 
 **`bitnet.py`** — TensorFlow port of the benchmark's PyTorch `BitLinear` / `BitLinear158b`: binary or
-ternary weights with scale β = mean|W| (Q1.7-rounded), a per-sample 8-bit absmax input quantiser, and
-the ablations `*_float`, `*_noact`, `*_frozen`. Called through `quant.py`.
+ternary weights with scale β = mean|W| (Q1.7-rounded, at least one step 2⁻⁷), a per-sample 8-bit
+absmax input quantiser, and the ablations `*_float`, `*_noact`, `*_frozen`. Called through `quant.py`.
 
 **`hgq_layers.py`** — HGQ 0.2.6 (`--precision hgq`). `ScaledHDense` is HGQ's `HDense` with the rule's
 init and forward multiplier; `build_hgq_mlp` builds the functional HGQ model with a width-scaled BOPs
@@ -52,11 +55,14 @@ penalty β·(d_base/D)^e and wraps it in `HGQMLP`, which mimics the `MLP` interf
 and `build_model`, which the sweep generators, analysis scripts and HLS tools import.
 
 **`diagnostics.py`** — `--diag`: an eager training step that additionally records per-variable
-gradient / update sizes and per-layer activation sizes, quantiser scales and code-flip fractions at a
-few diagnostic steps (stored in `history["diag"]`).
+gradient / update sizes and per-layer activation sizes (of the true layer inputs, also for
+`--arch resmlp`), quantiser scales and code-flip fractions at a few diagnostic steps (stored in
+`history["diag"]`).
 
 **`coord_check.py`** — coordinate checks (`python -m hpt.coord_check`): per-layer RMS of Δz, ΔW and
 gradients vs width over the first Adam steps, one figure per metric in `plots/coord_check_v2/`.
+`--depth` sets the number of hidden layers (default 3); arms other than `sp`, `sp_sqrtD`, `mup`,
+`umup` need an explicit LR (`--eta0 arm=value,...`).
 
 HLS / fixed-point modules (documented in `docs/hls_pipeline.md`):
 
@@ -107,14 +113,14 @@ mup_D256_L3_fixed4_latent_lr0.008_s0_<sha1[:8]>
 
 | topic | options |
 |---|---|
-| model / width | `--arm` (required; see `parametrization.ARMS`), `--width` (required), `--depth` (3), `--arch mlp\|resmlp`, `--hidden-dims "64,32,32"` (tapered net scaled to `--width`), `--d-base` (64), `--no-bias`, `--norm none\|rms` |
+| model / width | `--arm` (required; see `parametrization.ARMS`), `--width` (required), `--depth` (3), `--arch mlp\|resmlp`, `--hidden-dims "64,32,32"` (tapered net scaled to `--width`), `--d-base` (64), `--no-bias`, `--norm none\|rms` (`--hidden-dims`, `--no-bias`, `--norm rms`: MLP only) |
 | parametrisation ablations | `--mup-readout base\|legacy`, `--umup-input-lr const\|fan_out`, `--readout-zero-init`, `--hidden-lr-exp` (μP hidden LR exponent), `--depth-scaling none\|sqrt`, `--depth-base` |
 | precision | `--precision fp32\|fixed8\|fixed6\|fixed4\|fixed3\|fixed2\|ternary\|binary\|bitnet_*\|hgq`, `--scale-mode latent\|auto\|auto_float\|auto_tensor\|auto_epoch`, `--latent-scale init\|unit` |
-| calibrated ranges | `--range-mode init\|calib`, `--calib-file`, `--calib-dir`, `--calib-width`, `--calib-what all\|weights`, `--calib-rule mse\|max`, `--save-calib` |
+| calibrated ranges | `--range-mode init\|calib`, `--calib-file`, `--calib-dir`, `--calib-width`, `--calib-what all\|weights`, `--calib-rule mse\|max`, `--save-calib` (MLP only) |
 | HGQ | `--hgq-beta` (3e-6), `--hgq-beta-exp`, `--hgq-bw-lr-mult` |
 | optimiser / schedule | `--eta0` (required), `--adam-eps` (1e-14), `--epochs` (15), `--max-steps`, `--batch-size` (1024), `--schedule warmup_cosine\|constant\|cosine`, `--warmup-frac` (0.05), `--final-lr-frac` (0.1), `--weight-decay` |
 | task / data | `--task multiclass\|qg_vs_wzt`, `--data`, `--seed` |
-| measurements | `--evals-per-epoch`, `--eval-test`, `--tr-window` (20), `--diag` |
+| measurements | `--evals-per-epoch`, `--eval-test`, `--tr-window` (20; a shorter run has one window from step 0), `--diag` |
 | output | `--sweep` (results sub-folder), `--out-dir`, `--tag`, `--save-model`, `--force`, `--threads` (or `HPT_THREADS`) |
 
 ## Example

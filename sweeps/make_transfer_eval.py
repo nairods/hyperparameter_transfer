@@ -92,12 +92,15 @@ def main():
     parser.add_argument("--quant-sweeps", default=QUANT_SWEEPS, help="LR sweeps the quantised eta* come from")
     parser.add_argument("--version", default=None, choices=["v1", "v2"],
                         help="training settings (default: v2 if the sweep name starts with v2_)")
+    parser.add_argument("--force", action="store_true",
+                        help="rewrite the job lists even if condor_q shows queued / running jobs of the "
+                             "sweep (same as HPT_FORCE_REWRITE=1)")
     args = parser.parse_args()
     version = args.version or ("v2" if args.sweep.startswith("v2_") else "v1")
     optima = optimal_lrs(args.fp32_sweeps, args.quant_sweeps)
     seeds = [int(s) for s in args.seeds.split(",")]
     write_jobs(args.sweep, list(runs(optima, args.source_width, seeds, args.epochs, args.evals_per_epoch,
-                                     V1_SETTINGS if version == "v1" else None)))
+                                     V1_SETTINGS if version == "v1" else None)), force=args.force)
 
 
 if __name__ == "__main__":

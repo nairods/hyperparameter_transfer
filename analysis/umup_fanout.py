@@ -79,10 +79,12 @@ def main():
     df = df[keep]
     best = best_loss_table(df)
     best.to_csv(os.path.join(out_dir, "best_loss.csv"), index=False)
-    color = {arm: style.CATEGORICAL[style.ARM_ORDER.index(arm)] for arm in ARMS}
+    color = {arm: style.arm_color(arm) for arm in ARMS}
 
     # 1. best loss and 2. quantisation penalty vs width
-    fp32_best = best[best.precision == "fp32"].set_index(["arm", "width"])["final_val_loss"]
+    # FP32 reference: the "latent" rows only, so that (arm, width) is unique
+    fp32_best = (best[(best.precision == "fp32") & (best.scale_mode == "latent")]
+                 .set_index(["arm", "width"])["final_val_loss"])
     for kind in ("best", "penalty"):
         panel_settings = SETTINGS if kind == "best" else SETTINGS[1:]   # no FP32 panel for the penalty
         fig, axes = plt.subplots(1, len(panel_settings), figsize=(3.9 * len(panel_settings), 3.5),

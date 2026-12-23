@@ -10,7 +10,7 @@ Outputs
     fixed4/latent, D in WIDTHS, seeds 0 and 1, each at its fitted eta*.
 
 Usage
-    python sweeps/make_scale_stats.py [--version v1|v2]
+    python sweeps/make_scale_stats.py [--version v1|v2] [--force]
 """
 import os
 import sys
@@ -28,6 +28,9 @@ def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", default="v1", choices=["v1", "v2"])
+    parser.add_argument("--force", action="store_true",
+                        help="rewrite the job lists even if condor_q shows queued / running jobs of the "
+                             "sweep (same as HPT_FORCE_REWRITE=1)")
     args = parser.parse_args()
     sweep_prefix = "v2_" if args.version == "v2" else ""
     fp32_optima = pd.read_csv(os.path.join(PROJECT, "plots", f"{sweep_prefix}phase1_fp32", "optimum_all.csv"))
@@ -52,7 +55,7 @@ def main():
                                  "tag": "scale_stats",
                                  # v1 training settings (Adam eps 1e-8, legacy muP readout) for v1 runs
                                  **({"adam_eps": 1e-8, "mup_readout": "legacy"} if args.version == "v1" else {})})
-    write_jobs(f"{sweep_prefix}scale_stats", runs)
+    write_jobs(f"{sweep_prefix}scale_stats", runs, force=args.force)
 
 
 if __name__ == "__main__":

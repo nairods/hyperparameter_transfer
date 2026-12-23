@@ -103,8 +103,9 @@ mode, e.g. `fixed<19,9,RND,SAT>`. Defaults are `TRN` (floor) and `WRAP` (keep th
 
 Weights, biases and quantised ReLUs are typed **exactly** in every policy where possible (the
 quantiser grid is a power-of-two grid; the ReLU becomes `ufixed<b, log2 s, RND_CONV, SAT>`, matching
-QKeras' round-half-to-even and saturation). The policy decides the data path (input, accumulators,
-layer results, float activations):
+QKeras' round-half-to-even and saturation; hpt's ReLU ranges are always powers of two, and `_act_type`
+raises `ValueError` for any other `s`, which no `ufixed` type could represent). The policy decides the
+data path (input, accumulators, layer results, float activations):
 
 | policy | input | accum / result | untyped tensors (model default) | meaning |
 |---|---|---|---|---|
@@ -127,6 +128,11 @@ be identical and is skipped.
 **HGQ** models are exported through HGQ's proxy model, whose types come from the learned bit-widths.
 HGQ's converter only knows `HDense` (no multiplier), so `hgq_proxy` folds power-of-two multipliers
 exactly into the kernel (kernel *= m, fractional bits -= log2 m) and presents the layers as `HDense`.
+Non-power-of-two multipliers (u-μP's hidden √(2/fan_in) at fan_in = 4^k) are folded the same way with
+fractional bits -= round(log2 m), which is only **approximate** (the folded kernel is re-quantised on a
+grid 2^round(log2 m) · LSB instead of m · LSB). The study-6 HGQ results were produced this way, so the
+behaviour is kept; the layers are listed in `notes["nonpo2_multiplier"]` (stored in the evaluation
+JSON) and a `UserWarning` names each layer and its multiplier.
 This modifies the model in place, so the Python predictions are taken first.
 
 ## 6. Conversion and emulation (`convert`, `hpt/fixed_emu.py`)
@@ -158,6 +164,16 @@ converted (uncompiled) graph:
   - *Slow path*: otherwise every product must be rounded to the accumulator LSB individually; a small C
     kernel (compiled once with g++, cached in `$TMPDIR` under a hash of its source) does that.
     Saturating accumulators are not supported (they make the result depend on summation order).
+  - *int64 guard*: before any event is computed, `_plan` bounds every Dense layer from its types: the
+    largest |x| of the input type times the largest |w| of the weight type must stay below 2^63 (one
+    product), and fan_in such products (rounded right by the slow path's shift, or shifted left onto
+    the accumulator grid on the fast path) below 2^62, so adding the bias (|b| < 2^61, accumulators
+    have at most 62 bits) cannot overflow either. Roughly W_x + W_w + log2 fan_in <= 62 bits on the
+    fast path; otherwise `OverflowError` names the layer. The policies used here stay below: at most
+    2^57 for widths up to 1024 (FP32 models under `standard`, whose hidden layers get hls4ml-inferred
+    wide ReLU types; quantised models, including the 32-bit `float` weights, need <= 2^49).
+    `dense_round` repeats the check from the largest values present when called directly.
+  - The graph must start with its Input layer (`ValueError` otherwise, also in `truncating_products`).
 - **Inputs**: floats are mapped onto a grid 24 bits finer than the input type with a sticky bit, so
   ties are detected exactly, then rounded by the input type's mode.
 
@@ -169,7 +185,8 @@ the policies in `--check-policies` (default `default16,scan12`): `emu_vs_hls4ml_
 hls4ml's float32 output rounding (< 1e-6; `analysis/hls_degradation.py` warns otherwise). The `exact`
 policy (64-bit types, which the int64 emulator refuses) and HGQ proxies run through hls4ml itself on
 time-budgeted subsamples. The unit tests (`tests/test_hpt.py -k "hls or fixed_emu or exact_grid"`)
-check rounding modes, the C kernel against NumPy, and the emulator against hls4ml on a toy model.
+check rounding modes, the C kernel against NumPy, the emulator against hls4ml on a toy model, and the
+guards above (int64 bounds, Input-first graphs, power-of-two ReLU ranges, the HGQ multiplier warning).
 
 ## 7. Metrics and the physics gate (`hls_eval.compare`)
 
@@ -203,7 +220,14 @@ Reads all evaluations and writes to `plots/hls_degradation/`:
 - `ranges.png`: largest |pre-activation| of the hidden (D x D) layers vs width (hypothesis H1);
 - `umup_fixed_vs_float.png`: u-μP with rounded vs 32-bit weights (hypothesis H2);
 - `bench_lr.png`: benchmark architecture at D = 64, disagreement vs LR;
-- `summary.csv` (seed means per configuration and policy) and `models.csv` (per-model ranges).
+- `summary.csv` (seed means per configuration and policy), `headline.csv` (`hls_width`, rounded weights:
+  disagreement, worst |ΔAUC| and gate fraction per policy, precision, arm and width) and `models.csv`
+  (per-model ranges, with `dead` / `superseded` flags).
+
+Two kinds of models are left out of everything but `models.csv`: `hls_bench` models trained at an
+η\*(64) that a later, extended `hls_bench_lr` scan replaced (u-μP's first scan ended at its optimum, so
+18 models at η = 0.016 were retrained), and dead models (all hidden pre-activations 0, a constant
+predictor: Python and HLS agree trivially). The script prints the run ids it leaves out.
 
 ## Commands
 

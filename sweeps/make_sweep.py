@@ -23,19 +23,23 @@ Outputs
 
 Usage
     python sweeps/make_sweep.py configs/phase1_fp32.json   ->  sweeps/phase1_fp32.args
-    python -m sweeps.make_sweep configs/phase1_fp32.json [OUT_DIR]
+    python -m sweeps.make_sweep configs/phase1_fp32.json [OUT_DIR] [--force]
     condor/submit.sh sweeps/phase1_fp32.args
 
 Environment
-    HPT_CHUNK_H   target estimated CPU hours per condor job (default 5)
-    HPT_FLAVOUR   force one JobFlavour for every job (e.g. "tomorrow" when resubmitting stragglers)
+    HPT_CHUNK_H        target estimated CPU hours per condor job (default 5)
+    HPT_FLAVOUR        force one JobFlavour for every job (e.g. "tomorrow" when resubmitting stragglers)
+    HPT_FORCE_REWRITE  "1": rewrite the job lists even if condor_q shows queued / running jobs of the
+                       sweep (same as --force), see check_not_queued
 
-The helpers write_jobs, to_cli, PROJECT, CHUNK_BUDGET_S and FLAVOUR are imported by the other
-sweeps/make_*.py generators, so their names and behaviour are part of the interface.
+The helpers write_jobs, to_cli, check_not_queued, PROJECT, CHUNK_BUDGET_S and FLAVOUR are imported
+by the other sweeps/make_*.py generators, so their names and behaviour are part of the interface.
 """
+import argparse
 import itertools
 import json
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -64,6 +68,9 @@ def est_cost(width, epochs, precision="fp32", arch="mlp", depth=3):
     is_quantised = precision != "fp32"
     # cost_15_epochs: estimated seconds of a 15-epoch run, excluding the ~20 s process start-up
     if arch == "resmlp":     # calibrated on wd_pilot (D 64..1024 x L 2..32, lxbatch)
+        # Note: the leading 20 duplicates the start-up term added in the return statement below (and
+        # is scaled with epochs / 15). It is deliberately left in: the resmlp constants were fitted
+        # with it, so the estimates (and hence the chunking of existing sweeps) stay as calibrated.
         cost_15_epochs = 20 + (13 * depth + 5.5e-4 * width ** 2 * depth if is_quantised
                                else 6 * depth + 4.3e-4 * width ** 2 * depth)
     elif is_quantised:
@@ -81,9 +88,16 @@ def eta_grid(spec):
     6 significant digits so that the same grid point always gives the same --eta0 string (and hence
     the same run id), independently of floating-point noise in 2**x.
     """
-    n_points = int(round((spec["k_max"] - spec["k_min"]) / 1)) + 1   # k advances in steps of 1
-    k_values = [spec["k_min"] + i for i in range(n_points)]
-    return [float(f"{spec['center'] * 2 ** (k * spec.get('step', 0.5)):.6g}") for k in k_values]
+    k_bounds = []
+    for key in ("k_min", "k_max"):
+        k = spec[key]
+        # k counts grid steps; the step size itself is "step". Integral floats (10.0) are accepted.
+        if isinstance(k, bool) or not (isinstance(k, int) or (isinstance(k, float) and k.is_integer())):
+            raise ValueError(f"eta0 grid: {key} must be an integer (it counts grid steps of size "
+                             f"'step'), got {k!r} in {spec}")
+        k_bounds.append(int(k))
+    k_min, k_max = k_bounds
+    return [float(f"{spec['center'] * 2 ** (k * spec.get('step', 0.5)):.6g}") for k in range(k_min, k_max + 1)]
 
 
 def to_cli(cfg):
@@ -127,18 +141,76 @@ def expand(conf):
 PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def write_jobs(sweep, runs, out_dir=None):
+# condor/submit.sh submits sweeps/<name>.args with batch name "hpt_<name>" (condor_submit -batch-name)
+BATCH_PREFIX = "hpt_"
+
+
+def check_not_queued(sweep, force=False):
+    """Refuse (SystemExit) to rewrite the job lists of `sweep` while condor still has jobs of it.
+
+    Queued jobs read their chunk file (sweeps/chunks/<sweep>/NNNN.txt) only when they start, and a
+    retried job (max_retries in condor/sweep.sub) reads it again, so rewriting the chunks under
+    queued, running or held jobs silently changes what they run. The jobs are found with
+    `condor_q` (your own jobs on the default schedd) by their batch name "hpt_<sweep>", the name
+    condor/submit.sh gives them. `sweep` is the base name of the args file (sweeps/<sweep>.args).
+
+    Override with force=True (--force of the generators) or HPT_FORCE_REWRITE=1 in the environment,
+    e.g. after `condor_rm` or when the queued jobs are meant to pick up the new chunks. If condor_q
+    is not available or fails (e.g. not on an lxplus node), a note is printed to stderr and the
+    check passes. Messages go to stderr so that the generators' stdout is unchanged.
+    """
+    if force or os.environ.get("HPT_FORCE_REWRITE") == "1":
+        return
+    batch_name = BATCH_PREFIX + sweep
+    # ClassAd string literal: escape backslashes and quotes (sweep names normally contain neither)
+    batch_literal = batch_name.replace("\\", "\\\\").replace('"', '\\"')
+    command = ["condor_q", "-constraint", f'JobBatchName =?= "{batch_literal}"',
+               "-af", "ClusterId", "ProcId", "JobStatus"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:   # not installed, timed out, ...
+        print(f"note: could not check for queued condor jobs of {batch_name} ({error}); "
+              f"rewriting the job lists of {sweep} anyway", file=sys.stderr)
+        return
+    if result.returncode != 0:
+        print(f"note: condor_q failed (exit code {result.returncode}: {result.stderr.strip()[:300]}); "
+              f"could not check for queued condor jobs of {batch_name}, rewriting the job lists of "
+              f"{sweep} anyway", file=sys.stderr)
+        return
+    jobs = [line.split() for line in result.stdout.splitlines() if line.strip()]
+    if not jobs:
+        return
+    # JobStatus codes: 1 idle, 2 running, 3 removed, 4 completed, 5 held, 6 transferring output, 7 suspended
+    status_names = {"1": "idle", "2": "running", "5": "held"}
+    counts = {}
+    for job in jobs:
+        status = status_names.get(job[2] if len(job) > 2 else "", "other")
+        counts[status] = counts.get(status, 0) + 1
+    clusters = sorted({job[0] for job in jobs})
+    sys.exit(f"{sweep}: refusing to rewrite sweeps/chunks/{sweep}/: condor_q shows {len(jobs)} job(s) "
+             f"of batch {batch_name} ({', '.join(f'{n} {s}' for s, n in sorted(counts.items()))}; "
+             f"cluster(s) {' '.join(clusters)}). Queued jobs read their chunk file only when they "
+             f"start (and again on a retry), so they would run the new chunks instead of theirs.\n"
+             f"Wait until they have finished, or condor_rm {' '.join(clusters)}, then regenerate. To "
+             f"rewrite anyway, pass --force or set HPT_FORCE_REWRITE=1.")
+
+
+def write_jobs(sweep, runs, out_dir=None, force=False):
     """Pack runs into condor chunks and write sweeps/<sweep>.args. Skips runs whose result exists.
 
     runs: iterable of dicts of hpt.train options (without --sweep). Returns (n_total, n_todo, n_jobs).
+    force: rewrite the job lists even if condor_q shows jobs of the sweep (see check_not_queued).
 
     A run is "done" when results/<sweep>/<run_id>.json exists. hpt.train writes that file only at
     the end of a run, so crashed / evicted runs have no JSON and are picked up again simply by
     re-running the generator and resubmitting. The run id is computed exactly as hpt.train does it
     (by parsing the same command line), so it is stable across re-generations.
 
-    Note: the chunk directory sweeps/chunks/<sweep>/ is emptied and rewritten on every call.
+    Note: the chunk directory sweeps/chunks/<sweep>/ is emptied and rewritten on every call. To
+    protect queued jobs, which read their chunk file only when they start, write_jobs first calls
+    check_not_queued and exits if condor_q shows jobs of the sweep (unless force / HPT_FORCE_REWRITE=1).
     """
+    check_not_queued(sweep, force)
     result_dir = os.path.join(PROJECT, "results", sweep)
     finished_files = set(os.listdir(result_dir)) if os.path.isdir(result_dir) else set()
     todo, n_total, seen_run_ids = [], 0, set()
@@ -190,11 +262,22 @@ def write_jobs(sweep, runs, out_dir=None):
     return n_total, len(todo), len(chunks)
 
 
-def main(path, out_dir=None):
-    """Expand the config at `path` and write <out_dir or sweeps/>/<sweep>.args."""
-    conf = json.load(open(path))
-    return write_jobs(conf["sweep"], expand(conf), out_dir)
+def main(argv=None):
+    """Command line: expand configs/<name>.json and write <out_dir or sweeps/>/<sweep>.args."""
+    parser = argparse.ArgumentParser(
+        description="Expand a sweep config into HTCondor job lists (sweeps/<sweep>.args + "
+                    "sweeps/chunks/<sweep>/), skipping runs whose result JSON exists.")
+    parser.add_argument("config", help="sweep config, e.g. configs/wd_grid.json (schema: configs/README.md)")
+    parser.add_argument("out_dir", nargs="?", default=None,
+                        help="directory for the .args file (default: sweeps/); chunks always go to sweeps/chunks/")
+    parser.add_argument("--force", action="store_true",
+                        help="rewrite the job lists even if condor_q shows queued / running jobs of this "
+                             "sweep (same as HPT_FORCE_REWRITE=1)")
+    args = parser.parse_args(argv)
+    with open(args.config) as config_file:
+        conf = json.load(config_file)
+    return write_jobs(conf["sweep"], expand(conf), args.out_dir, force=args.force)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    main()

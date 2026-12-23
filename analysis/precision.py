@@ -42,6 +42,8 @@ def fp32_transfer(df, opt):
 
     Returns one row per (arm, width, scale_mode, precision) with columns eta_star, eta_ratio_vs_fp32,
     loss_best (best seed-mean grid loss), loss_at_fp32_eta and degradation = loss_at_fp32_eta - loss_best.
+    If the FP32 eta* is NaN (no finite FP32 loss on the grid), eta_ratio_vs_fp32, loss_at_fp32_eta and
+    degradation are NaN.
     """
     rows = []
     for (arm, width, mode), group in df.groupby(["arm", "width", "scale_mode"]):
@@ -52,7 +54,11 @@ def fp32_transfer(df, opt):
         eta_fp32 = fp32_optimum["eta_star"].iloc[0]
         for prec, prec_runs in group.groupby("precision"):
             mean_loss = prec_runs.groupby("eta0")["final_val_loss"].mean()   # indexed by eta0
-            nearest = np.argmin(np.abs(np.log2(mean_loss.index.values) - math.log2(eta_fp32)))
+            # (a NaN eta_fp32 would make argmin pick the smallest LR: no penalty then)
+            loss_at_fp32_eta = np.nan
+            if np.isfinite(eta_fp32):
+                nearest = np.argmin(np.abs(np.log2(mean_loss.index.values) - math.log2(eta_fp32)))
+                loss_at_fp32_eta = mean_loss.values[nearest]
             optimum = opt[(opt.arm == arm) & (opt.width == width) & (opt.scale_mode == mode) &
                           (opt.precision == prec)]
             rows.append({"arm": arm, "width": width, "scale_mode": mode, "precision": prec,
@@ -60,8 +66,8 @@ def fp32_transfer(df, opt):
                          "eta_ratio_vs_fp32": ((optimum["eta_star"].iloc[0] / eta_fp32) if len(optimum)
                                                else np.nan),
                          "loss_best": np.nanmin(mean_loss.values),
-                         "loss_at_fp32_eta": mean_loss.values[nearest],
-                         "degradation": mean_loss.values[nearest] - np.nanmin(mean_loss.values)})
+                         "loss_at_fp32_eta": loss_at_fp32_eta,
+                         "degradation": loss_at_fp32_eta - np.nanmin(mean_loss.values)})
     return pd.DataFrame(rows)
 
 
@@ -123,7 +129,7 @@ def plot_ratio(tab, out):
                     continue
                 rows = rows.set_index("precision").reindex(precs)
                 ax.plot(range(len(precs)), rows["eta_ratio_vs_fp32"], marker="o", ls=ls,
-                        color=style.CATEGORICAL[style.ARM_ORDER.index(arm)],
+                        color=style.arm_color(arm),
                         label=f"{style.ARM_LABEL[arm]}, D={width}")
         ax.axhline(1.0, color="#52514e", lw=0.8)
         ax.set_yscale("log", base=2)

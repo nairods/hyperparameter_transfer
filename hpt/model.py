@@ -47,6 +47,11 @@ class MLP(tf.keras.Model):
         quantizer = self.act_qs[i]
         return tf.nn.relu(h) if quantizer is None else quantizer(h)
 
+    def layer_inputs(self, x, hidden):
+        """Input of every dense layer, [x, act(z_1), ..., act(z_{L-1})], from x and the hidden list
+        of call(x, return_hidden=True) (before any BitNet input quantiser; used by diagnostics)."""
+        return [x] + [self._act(z, i) for i, z in enumerate(hidden[:-1])]
+
     def call(self, x, return_hidden=False):
         pre_activations = []
         h = x
@@ -79,6 +84,18 @@ class ResMLP(tf.keras.Model):
         quantizer = self.act_qs[i]
         return tf.nn.relu(h) if quantizer is None else quantizer(h)
 
+    def layer_inputs(self, x, hidden):
+        """Input of every dense layer, [x, act(h_0), act(h_1), ..., act(h_L)], from x and the hidden
+        list of call(x, return_hidden=True). The residual stream h_i = h_{i-1} + branch_mult * z_i
+        is rebuilt with the same operations as in call, so the values are identical (the input of
+        block i + 1 and of the readout is act(h_i), not act(z_i))."""
+        h = hidden[0]
+        inputs = [x, self._act(h, 0)]
+        for i, z in enumerate(hidden[1:-1], start=1):
+            h = h + self.branch_mult * z
+            inputs.append(self._act(h, i))
+        return inputs
+
     def call(self, x, return_hidden=False):
         h = self.dense_layers[0](x)
         pre_activations = [h]
@@ -94,11 +111,15 @@ class ResMLP(tf.keras.Model):
 
 def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_base=64, seed=0,
                  n_in=16, n_out=5, umup_input_lr="const", depth_scaling="none", depth_base=2,
-                 mup_readout="base"):
+                 mup_readout="base", readout_zero_init=False, hidden_lr_exp=1.0, latent_scale="init"):
     """Residual MLP with `depth` blocks of width `width`. Returns (ResMLP, layer_info).
 
     depth_scaling "sqrt": depth-muP, branch multiplier and block LR x sqrt(depth_base / depth).
-    Quantiser ranges are always init-based here (no calibration, no BitNet input quantiser).
+    umup_input_lr / mup_readout / readout_zero_init / hidden_lr_exp: as in build_mlp (the hidden
+    rule applies to the block matrices). precision / scale_mode / latent_scale: see hpt.quant; BitNet
+    precisions also quantise every layer's input, as in build_mlp.
+    Not implemented here (hpt.train rejects them for --arch resmlp): calibrated quantiser ranges
+    (range_mode calib), RMS norm, layers without bias, tapered hidden_dims.
     """
     from .parametrization import TensorRule
     # depth-muP factor a_L: L branches of size a_L add up to sqrt(L) * a_L at init and L * a_L^2 in
@@ -108,7 +129,7 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
     layers, info, act_qs = [], [], []
     for i, (role, fan_in, fan_out) in enumerate(shapes):
         rule = get_tensor_rule(arm, role, fan_in, fan_out, width, d_base, umup_input_lr,
-                               mup_readout=mup_readout)
+                               readout_zero_init, mup_readout=mup_readout, hidden_lr_exp=hidden_lr_exp)
         if role == "hidden" and depth_factor != 1.0:   # depth-muP: LR of block weights x sqrt(L_base/L)
             rule = TensorRule(rule.init_std, rule.multiplier, rule.lr_mult * depth_factor,
                               rule.bias_lr_mult * depth_factor)
@@ -117,14 +138,16 @@ def build_resmlp(arm, width, depth=2, precision="fp32", scale_mode="latent", d_b
         ref_rule = get_tensor_rule(arm, role, ref_fan_in, fan_out if role == "output" else d_base,
                                    d_base, d_base, umup_input_lr)
         kernel_quantizer, bias_quantizer = layer_quantizers(precision, role, scale_mode,
-                                                            ref_rule.init_std, None, rule=rule)
+                                                            ref_rule.init_std, None, latent_scale,
+                                                            rule=rule)
         layers.append(ScaledQDense(fan_out, rule, kernel_quantizer, bias_quantizer, role=role,
-                                   seed=seed * 1000 + i, name=f"dense_{i}_{role}"))
+                                   seed=seed * 1000 + i, name=f"dense_{i}_{role}",
+                                   input_quantizer=input_quantizer(precision)))
         info.append({"role": role, "fan_in": fan_in, "fan_out": fan_out, **rule.as_dict(),
                      "branch_mult": depth_factor if role == "hidden" else None,
                      "kernel_quantizer": kernel_quantizer.describe() if kernel_quantizer else None,
                      "bias_s": bias_quantizer.s if bias_quantizer else None})
-    act_qs = [act_quantizer(precision) for _ in range(depth + 1)]
+    act_qs = [act_quantizer(precision, None, latent_scale) for _ in range(depth + 1)]
     model = ResMLP(layers, act_qs, depth_factor)
     model.build((None, n_in))
     return model, info

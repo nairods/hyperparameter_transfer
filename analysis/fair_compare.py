@@ -17,9 +17,13 @@ level (ln 5). BOPs assumptions: network inputs 16 bit for fixed-point / ternary 
 precision's activation quantiser (fixedN: N bits; ternary / binary / BitNet: 8 bits); ternary
 weights count 2 bits; HGQ uses its measured final_bops.
 
-Reads the raw run JSONs of SOURCES from the first of RESULT_ROOTS that has them (no CSV fallback:
-the per-epoch history is needed), cached as results/_cache/fair_<sweep>.pkl. Only the standard
-benchmark MLP is used (depth 3, 15 epochs, no norm / weight decay, v2 readout), widths >= 32.
+Reads the raw run JSONs of SOURCES from the first of RESULT_ROOTS that has them, cached as
+results/_cache/fair_<sweep>.pkl. A sweep without raw JSONs in any root falls back to the summary CSV
+<root>/<sweep>.csv (first root that has it, e.g. this checkout's results/ in a fresh clone): the CSV
+has the final losses and wall times, so budget A is complete, but not the per-layer quantiser
+descriptions (BOPs) or the per-epoch history, so such runs are left out of B and C. RESULT_ROOTS
+lists the author's EOS checkouts after this one; adjust them elsewhere. Only the standard benchmark
+MLP is used (depth 3, 15 epochs, no norm / weight decay, v2 readout), widths >= 32.
 
 Writes plots/fair_compare/:
   tuning_budget.csv, tuning_budget_table.csv, tuning_budget_D<target>.png    (A)
@@ -67,6 +71,15 @@ def find_dir(sweep):
         sweep_dir = os.path.join(root, sweep)
         if os.path.isdir(sweep_dir):
             return sweep_dir
+    return None
+
+
+def find_csv(sweep):
+    """Summary CSV <root>/<sweep>.csv of `sweep` in the first RESULT_ROOTS entry that has it, else None."""
+    for root in RESULT_ROOTS:
+        path = os.path.join(root, f"{sweep}.csv")
+        if os.path.exists(path):
+            return path
     return None
 
 
@@ -140,13 +153,55 @@ def run_row(r, sweep):
             "hist": hist}
 
 
+def csv_rows(path, sweep):
+    """run_row()-like table from a summary CSV (analyze.collect or std_hgqbit.load format).
+
+    Same run selection and loss clipping as run_row(); params from hpt.parametrization.layer_shapes.
+    Not in the CSV, hence NaN / empty: bops (except HGQ's final_bops), samples_per_epoch and hist; the
+    raw-only selection keys max_steps (assumed unset) and, for analyze.collect CSVs, task / hidden_dims.
+    """
+    from hpt.parametrization import layer_shapes
+    df = pd.read_csv(path, low_memory=False)
+
+    def col(name, default):
+        return df[name].where(df[name].notna(), default) if name in df else pd.Series(default, index=df.index)
+    keep = ((col("arch", "mlp") == "mlp") & (col("depth", 3) == 3) & (col("epochs", np.nan) == 15)
+            & (col("task", "multiclass") == "multiclass") & (col("hidden_dims", "").astype(str) == "")
+            & (col("norm", "none") == "none") & (pd.to_numeric(col("weight_decay", 0), errors="coerce") == 0)
+            & (col("mup_readout", "base") == "base"))
+    rows = []
+    for rec in df[keep].to_dict("records"):
+        cfg = {k: v for k, v in rec.items() if not (isinstance(v, float) and math.isnan(v))}
+        loss = rec.get("final_val_loss", np.nan)
+        diverged = str(rec.get("diverged")) in ("True", "true", "1", "1.0")
+        if not np.isfinite(loss) or diverged:
+            loss = CHANCE
+        width = int(rec["width"])
+        rows.append({"sweep": sweep, "setting": setting_label(cfg),
+                     # CSV arms carry analyze.arm_label's suffix; run_row() uses the config's arm
+                     "arm": "umup" if rec["arm"] == "umup_fo" else rec["arm"],
+                     "width": width, "eta0": float(rec["eta0"]), "seed": int(rec["seed"]), "loss": min(loss, CHANCE),
+                     "auc": rec.get("final_val_auc", np.nan), "wall": rec.get("wall_time_s", np.nan),
+                     "params": sum(fan_in * fan_out + fan_out for _, fan_in, fan_out in layer_shapes(width)),
+                     "bops": rec.get("final_bops", np.nan) if cfg["precision"] == "hgq" else np.nan,
+                     "samples_per_epoch": np.nan, "hist": []})
+    return pd.DataFrame(rows)
+
+
 def load_sweep(sweep):
     """run_row() table of one sweep; the pickle cache is reused while newer than the raw directory and
-    written with the same CACHE_V from the same source directory."""
+    written with the same CACHE_V from the same source directory. Without raw JSONs in any root the
+    summary CSV is used (csv_rows); without either the sweep is skipped (empty table)."""
     sweep_dir = find_dir(sweep)
     if sweep_dir is None:
-        print(f"  {sweep}: no raw results found, skipped")
-        return pd.DataFrame()
+        csv_path = find_csv(sweep)
+        if csv_path is None:
+            print(f"  {sweep}: no raw results or summary CSV found, skipped")
+            return pd.DataFrame()
+        df = csv_rows(csv_path, sweep)
+        print(f"  {sweep}: {len(df)} runs from the summary CSV {csv_path} (no raw JSONs: no BOPs / per-epoch "
+              f"history, budgets B and C skip them)")
+        return df
     cache = os.path.join(PROJECT_DIR, "results", "_cache", f"fair_{sweep}.pkl")
     if os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(sweep_dir):
         df = pd.read_pickle(cache)
@@ -168,8 +223,15 @@ def load_sweep(sweep):
 
 
 def load_all():
-    """All SOURCES runs with width >= 32, restricted to SETTINGS and ARMS."""
-    df = pd.concat([load_sweep(s) for s in SOURCES], ignore_index=True)
+    """All SOURCES runs with width >= 32, restricted to SETTINGS and ARMS.
+
+    Raises FileNotFoundError if no sweep of SOURCES has raw JSONs or a summary CSV in RESULT_ROOTS.
+    """
+    parts = [part for part in (load_sweep(s) for s in SOURCES) if len(part)]
+    if not parts:
+        raise FileNotFoundError(f"no runs of {', '.join(SOURCES)} found (raw JSONs <root>/<sweep>/ or summary "
+                                f"CSVs <root>/<sweep>.csv) in RESULT_ROOTS = {RESULT_ROOTS}")
+    df = pd.concat(parts, ignore_index=True)
     df = df[df.width >= 32]
     return df[df.setting.isin(SETTINGS) & df.arm.isin(ARMS)].reset_index(drop=True)
 
@@ -371,7 +433,7 @@ def compute_points(pw, kind):
         for epoch, loss in enumerate(hist, start=1):
             rows.append({"setting": row.setting, "arm": row.arm, "width": row.width, "epoch": epoch,
                          "flops": 6.0 * row.params * row.samples_per_epoch * epoch, "loss": loss})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows, columns=["setting", "arm", "width", "epoch", "flops", "loss"])
 
 
 def threshold_table(cp_t, cp_x, pw, deltas=(0.005, 0.01, 0.02)):
@@ -550,9 +612,12 @@ def main():
     plot_bops(width_results, os.path.join(OUT, "bops_pareto.png"))
     bops_budget = bops_table(width_results)
     bops_budget.to_csv(os.path.join(OUT, "bops_budget_table.csv"), index=False)
-    pivot = bops_budget.pivot_table(index=["bops_budget", "lr"], columns="arm", values="loss")
-    print(f"\nB. best held-out loss within a BOPs budget (any precision / width):\n{pivot.round(4)}")
-    summary["bops"] = {f"{b:.0e}|{k}": row.dropna().round(4).to_dict() for (b, k), row in pivot.iterrows()}
+    if len(bops_budget):
+        pivot = bops_budget.pivot_table(index=["bops_budget", "lr"], columns="arm", values="loss")
+        print(f"\nB. best held-out loss within a BOPs budget (any precision / width):\n{pivot.round(4)}")
+        summary["bops"] = {f"{b:.0e}|{k}": row.dropna().round(4).to_dict() for (b, k), row in pivot.iterrows()}
+    else:
+        print("\nB. no BOPs (they need the raw run JSONs)")
 
     # C. training compute
     compute_tuned = compute_points(width_results, "tuned")
@@ -560,13 +625,16 @@ def main():
     plot_compute(compute_tuned, compute_transfer, os.path.join(OUT, "compute_envelope.png"))
     thresholds = threshold_table(compute_tuned, compute_transfer, width_results)
     thresholds.to_csv(os.path.join(OUT, "time_to_threshold.csv"), index=False)
-    pivot = thresholds[thresholds.delta == 0.01].pivot_table(index="setting", columns="arm",
-                                                             values="flops_transfer", dropna=False)
-    print(f"\nC. training FLOPs to reach (best tuned loss of the setting + 0.01), LR from D=64:\n"
-          f"{pivot.map(lambda v: '' if pd.isna(v) else f'{v:.2e}' if np.isfinite(v) else 'never')}")
-    summary["flops_to_best+0.01_transfer"] = {s: {k: (float(v) if np.isfinite(v) else None)
-                                                  for k, v in row.dropna().items()}
-                                              for s, row in pivot.iterrows()}
+    if "flops_transfer" in thresholds:
+        pivot = thresholds[thresholds.delta == 0.01].pivot_table(index="setting", columns="arm",
+                                                                 values="flops_transfer", dropna=False)
+        print(f"\nC. training FLOPs to reach (best tuned loss of the setting + 0.01), LR from D=64:\n"
+              f"{pivot.map(lambda v: '' if pd.isna(v) else f'{v:.2e}' if np.isfinite(v) else 'never')}")
+        summary["flops_to_best+0.01_transfer"] = {s: {k: (float(v) if np.isfinite(v) else None)
+                                                      for k, v in row.dropna().items()}
+                                                  for s, row in pivot.iterrows()}
+    else:
+        print("\nC. no per-epoch histories with the LR from D=64 (they need the raw run JSONs)")
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1, default=float)
     print("wrote", os.path.join(OUT, "summary.json"))

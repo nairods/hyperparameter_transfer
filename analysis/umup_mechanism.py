@@ -48,14 +48,20 @@ def load():
     """All untagged MLP runs of SWEEPS for the VARIANTS, WIDTHS and SETTINGS above (analyze.collect columns).
 
     Weight-decay runs get "+wd" appended to their arm so that they form their own variant. FP32 runs are
-    kept whatever their scale_mode (the scale mode only matters when quantised).
+    kept whatever their scale_mode (the scale mode only matters when quantised; the FP32 references
+    below use scale_mode "latent"). Sweeps with neither results/<sweep>/ nor results/<sweep>.csv are
+    skipped.
     """
     frames = []
     for sweep in SWEEPS.split(","):
-        if os.path.isdir(os.path.join(PROJECT_DIR, "results", sweep)):
+        if (os.path.isdir(os.path.join(PROJECT_DIR, "results", sweep))
+                or os.path.exists(os.path.join(PROJECT_DIR, "results", f"{sweep}.csv"))):
             frames.append(collect(sweep))
+    if not frames:
+        raise FileNotFoundError(f"none of the sweeps {SWEEPS} found in {os.path.join(PROJECT_DIR, 'results')}")
     df = pd.concat(frames, ignore_index=True)
-    weight_decay = pd.to_numeric(df.get("weight_decay", 0.0), errors="coerce").fillna(0.0)
+    weight_decay = pd.to_numeric(df.get("weight_decay", pd.Series(0.0, index=df.index)),
+                                 errors="coerce").fillna(0.0)
     df.loc[weight_decay > 0, "arm"] = df.loc[weight_decay > 0, "arm"] + "+wd"
     # tagged runs (extra seeds, scale_stats, ...) are not part of the plain LR grid
     df = df[(df["tag"].fillna("") == "") & df.arm.isin(VARIANTS) & df.width.isin(WIDTHS)]
@@ -122,7 +128,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     df = load()
     variants = [v for v in VARIANTS if v in set(df.arm)]
-    color = {v: style.CATEGORICAL[style.ARM_ORDER.index(v) % len(style.CATEGORICAL)] for v in variants}
+    color = {v: style.arm_color(v) for v in variants}
     opt = optimum_table(df, ["arm", "width", "precision", "scale_mode"])
     # seed-mean loss per LR grid point, and its minimum over the grid ("best loss") per width
     means = (df.groupby(["arm", "precision", "scale_mode", "width", "eta0"])["final_val_loss"]
@@ -145,7 +151,8 @@ def main():
                                   & (means.scale_mode == mode)]
             best_loss = best[(best.arm == variant) & (best.precision == prec)
                              & (best.scale_mode == mode)].set_index("width")
-            best_loss_fp32 = best[(best.arm == variant) & (best.precision == "fp32")].set_index("width")
+            best_loss_fp32 = best[(best.arm == variant) & (best.precision == "fp32")
+                                  & (best.scale_mode == "latent")].set_index("width")
             rows.append({"precision": prec, "scale_mode": mode, "variant": variant, "slope": slope,
                          "penalty_eta32_at_2048": penalty_using(variant_means, optima.eta_star.get(32, np.nan),
                                                                 2048),
@@ -207,7 +214,8 @@ def main():
                     if kind == "quant_penalty":
                         if prec == "fp32":
                             continue
-                        best_loss_fp32 = (best[(best.arm == variant) & (best.precision == "fp32")]
+                        best_loss_fp32 = (best[(best.arm == variant) & (best.precision == "fp32")
+                                               & (best.scale_mode == "latent")]
                                           .set_index("width").final_val_loss)
                         y = y.values - best_loss_fp32.reindex(x).values
                 # dashed = the abc-symmetric twins (same dynamics as mup / umup, other storage scale)

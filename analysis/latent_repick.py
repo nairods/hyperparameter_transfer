@@ -110,9 +110,9 @@ def main():
                  if len(finite) >= 3 else np.nan)
         means_2048 = means[(means.arm == arm) & (means.precision == prec) & (means.variant == variant)
                            & (means.width == 2048)]
-        # penalty at D=2048 of the grid LR nearest to eta*(D=32)
+        # penalty at D=2048 of the grid LR nearest to eta*(D=32) (NaN if eta*(D=32) is missing or NaN)
         penalty = np.nan
-        if len(means_2048) and 32 in optima.index:
+        if len(means_2048) and 32 in optima.index and np.isfinite(optima.loc[32, "eta_star"]):
             eta_from_32 = means_2048.eta0.values[np.argmin(np.abs(np.log2(means_2048.eta0.values)
                                                                   - np.log2(optima.loc[32, "eta_star"])))]
             penalty = (means_2048[means_2048.eta0 == eta_from_32].final_val_loss.iloc[0]

@@ -7,10 +7,11 @@ or precision has the same colour and position in all figures. Typical use:
     style.apply()                                   # rcParams for all figures of the script
     colors = style.width_colors(widths)             # narrow = light blue ... wide = dark blue
     label = style.ARM_LABEL.get(arm, arm)           # LaTeX label of an arm
+    color = style.arm_color(arm)                    # colour of an arm (position in ARM_ORDER)
 
-Several modules index CATEGORICAL by position in ARM_ORDER (arm i gets CATEGORICAL[i], mostly without
-wrap-around, so only the first 9 arms can be drawn there). New arms / precisions are therefore
-appended at the end of the lists, which keeps all existing colours unchanged.
+Arm i of ARM_ORDER gets CATEGORICAL[i], wrapping around after the 9 hues (arm_color); precision i of
+PRECISION_ORDER likewise (precision_colors). New arms / precisions are therefore appended at the end
+of the lists, which keeps all existing colours unchanged.
 """
 import matplotlib as mpl
 
@@ -43,6 +44,12 @@ def width_colors(widths):
     n = len(widths)
     ramp_index = [round(i * (len(WIDTH_RAMP) - 1) / max(1, n - 1)) for i in range(n)]
     return {w: WIDTH_RAMP[i] for w, i in zip(widths, ramp_index)}
+
+
+def arm_color(arm):
+    """Colour of `arm`: CATEGORICAL by its position in ARM_ORDER, modulo the 9 hues (arms 9, 10, ...
+    reuse the colours of arms 0, 1, ...). Raises ValueError for an arm that is not in ARM_ORDER."""
+    return CATEGORICAL[ARM_ORDER.index(arm) % len(CATEGORICAL)]
 
 
 def precision_colors(precisions):

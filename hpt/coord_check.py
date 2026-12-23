@@ -13,12 +13,14 @@ Metrics recorded per layer after step t (one figure per metric):
 Expectations (Adam, after the first few steps): muP / u-muP -> own_dz and fwd_dz flat in width;
 SP -> own_dz grows ~ D in hidden/output layers.
 
-Each (arm, width, seed) trains a fresh hpt.model.build_mlp network for `--steps` Adam steps with the
-same per-tensor LR groups as hpt.train (no warmup / schedule), at the fixed LR DEFAULT_ETA[arm].
+Each (arm, width, seed) trains a fresh hpt.model.build_mlp network (`--depth` hidden layers, default
+3) for `--steps` Adam steps with the same per-tensor LR groups as hpt.train (no warmup / schedule), at
+the fixed LR DEFAULT_ETA[arm]; arms without a default need `--eta0 arm=value`.
 Figures go to plots/coord_check_v2/<metric>_<precision tag>.png (one row per arm, one column per layer).
 
 python -m hpt.coord_check --precision fp32
 python -m hpt.coord_check --precision fixed4 --scale-mode latent
+python -m hpt.coord_check --arms mup,mup_u --eta0 mup_u=0.01 --depth 4
 """
 import argparse
 import os
@@ -36,7 +38,8 @@ METRICS = {
     "grad_rms": r"RMS $\partial L/\partial W$",
     "bwd_signal": r"RMS $\partial L/\partial z$ $\times$ batch",
 }
-# theoretical width exponent of own_dz per (arm, role) for Adam, used as dashed guide lines
+# theoretical width exponent of own_dz per (arm, role) for Adam, used as dashed guide lines (arms
+# not listed get no guide line)
 OWN_DZ_SLOPE = {"sp": {"input": 0, "hidden": 1, "output": 1},
                 "sp_sqrtD": {"input": -0.5, "hidden": 0.5, "output": 0.5},
                 "mup": {"input": 0, "hidden": 0, "output": 0},
@@ -49,18 +52,18 @@ def rms(x):
 
 
 def run(arm, width, precision, scale_mode, eta0, steps, X, Y, seed=0, batch=1024, mup_readout="base",
-        adam_eps=1e-14):
+        adam_eps=1e-14, depth=3):
     """Train one network for `steps` Adam steps and record the METRICS after every step.
 
     X, Y: training features / labels. The first 4096 rows form the fixed evaluation batch; step t
-    trains on the rows right after it, so no batch is reused.
+    trains on the rows right after it, so no batch is reused. depth: hidden layers of the MLP.
     Returns {metric: [[value per dense layer] for each step]}.
     """
     import tensorflow as tf
     from .model import build_mlp
     tf.random.set_seed(seed)
-    model, _ = build_mlp(arm, width, precision=precision, scale_mode=scale_mode, seed=seed,
-                         mup_readout=mup_readout)
+    model, _ = build_mlp(arm, width, depth=depth, precision=precision, scale_mode=scale_mode,
+                         seed=seed, mup_readout=mup_readout)
     layers = model.dense_layers
     # one Adam per LR multiplier, as in hpt.train
     lr_groups = {}
@@ -78,8 +81,7 @@ def run(arm, width, precision, scale_mode, eta0, steps, X, Y, seed=0, batch=1024
     def layer_inputs(x):
         """([input of each dense layer], [pre-activation of each dense layer]) on batch x."""
         _, pre = model(x, return_hidden=True)
-        inputs = [x.numpy()] + [model._act(z, i).numpy() for i, z in enumerate(pre[:-1])]
-        return inputs, [z.numpy() for z in pre]
+        return [h.numpy() for h in model.layer_inputs(x, pre)], [z.numpy() for z in pre]
 
     _, pre_init = layer_inputs(x_eval)
     history = {m: [] for m in METRICS}
@@ -111,6 +113,27 @@ def run(arm, width, precision, scale_mode, eta0, steps, X, Y, seed=0, batch=1024
     return history
 
 
+def eta_per_arm(arms, overrides=""):
+    """{arm: eta0}: DEFAULT_ETA updated with "arm=value,..." overrides; ValueError if an arm has none."""
+    etas = dict(DEFAULT_ETA)
+    for item in filter(None, overrides.split(",")):
+        arm, _, value = item.partition("=")
+        etas[arm.strip()] = float(value)
+    missing = [arm for arm in arms if arm not in etas]
+    if missing:
+        raise ValueError(f"no default eta0 for arm(s) {missing} (DEFAULT_ETA covers {sorted(DEFAULT_ETA)}); "
+                         "pass e.g. --eta0 " + ",".join(f"{arm}=0.01" for arm in missing))
+    return {arm: etas[arm] for arm in arms}
+
+
+def layer_names(depth):
+    """(column titles, roles) of the dense layers of a depth-`depth` MLP."""
+    from .parametrization import layer_shapes
+    roles = [role for role, _, _ in layer_shapes(64, depth)]
+    names = ["input"] + [f"hidden {i}" for i in range(1, depth)] + ["output (logits)"]
+    return names, roles
+
+
 def main():
     """CLI: run the coordinate checks for all arms and widths and save one figure per metric."""
     parser = argparse.ArgumentParser()
@@ -118,6 +141,9 @@ def main():
     parser.add_argument("--scale-mode", default="latent")
     parser.add_argument("--widths", default="4,8,16,32,64,128,256,512,1024,2048")
     parser.add_argument("--arms", default="sp,sp_sqrtD,mup,umup")
+    parser.add_argument("--depth", type=int, default=3, help="hidden layers (depth + 1 dense layers)")
+    parser.add_argument("--eta0", default="",
+                        help='"arm=value,...": eta0 of arms without (or overriding) a DEFAULT_ETA entry')
     parser.add_argument("--steps", type=int, default=10)
     parser.add_argument("--seeds", type=int, default=2)
     parser.add_argument("--out-dir", default=os.path.join(PROJECT_DIR, "plots", "coord_check_v2"))
@@ -125,6 +151,12 @@ def main():
     parser.add_argument("--adam-eps", type=float, default=1e-14,
                         help="v2 default; the v1 plots in plots/coord_check used Keras' default 1e-7")
     args = parser.parse_args()
+    arms = args.arms.split(",")
+    if args.precision != "fp32":   # the quantised sweeps cover sp / mup / umup only
+        arms = [x for x in arms if x != "sp_sqrtD"]
+    etas = eta_per_arm(arms, args.eta0)   # fail before loading data / training
+    names, roles = layer_names(args.depth)
+    n_cols = len(names)
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -134,15 +166,11 @@ def main():
     data = load()
     X, Y = data["X_train"], data["y_train"]
     widths = [int(w) for w in args.widths.split(",")]
-    arms = args.arms.split(",")
-    if args.precision != "fp32":   # the quantised sweeps cover sp / mup / umup only
-        arms = [x for x in arms if x != "sp_sqrtD"]
-    names = ["input", "hidden 1", "hidden 2", "output (logits)"]
-    roles = ["input", "hidden", "hidden", "output"]
     results = {}
     for arm in arms:
-        results[arm] = {w: [run(arm, w, args.precision, args.scale_mode, DEFAULT_ETA[arm], args.steps,
-                                X, Y, seed=s, mup_readout=args.mup_readout, adam_eps=args.adam_eps)
+        results[arm] = {w: [run(arm, w, args.precision, args.scale_mode, etas[arm], args.steps,
+                                X, Y, seed=s, mup_readout=args.mup_readout, adam_eps=args.adam_eps,
+                                depth=args.depth)
                             for s in range(args.seeds)] for w in widths}
         print(arm, "done", flush=True)
     steps_show = [1, 2, 5, args.steps]
@@ -150,16 +178,17 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     tag = f"{args.precision}_{args.scale_mode}" if args.precision != "fp32" else "fp32"
     for metric, ylabel in METRICS.items():
-        fig, axes = plt.subplots(len(arms), 4, figsize=(12, 2.5 * len(arms)), sharex=True, squeeze=False)
+        fig, axes = plt.subplots(len(arms), n_cols, figsize=(3 * n_cols, 2.5 * len(arms)), sharex=True,
+                                 squeeze=False)
         for row, arm in enumerate(arms):
-            for col in range(4):
+            for col in range(n_cols):
                 ax = axes[row, col]
                 for t in steps_show:
                     # mean over seeds of the metric after step t, one value per width
                     vals = [np.mean([seed_run[metric][t - 1][col] for seed_run in results[arm][w]])
                             for w in widths]
                     ax.plot(widths, vals, marker="o", ms=3.5, color=step_cols[t], label=f"step {t}")
-                if metric == "own_dz":
+                if metric == "own_dz" and arm in OWN_DZ_SLOPE:
                     slope = OWN_DZ_SLOPE[arm][roles[col]]
                     # theory guide line anchored at D = 64 after the last step
                     v_ref = (np.mean([seed_run[metric][args.steps - 1][col] for seed_run in results[arm][64]])
@@ -173,13 +202,13 @@ def main():
                 if row == 0:
                     ax.set_title(names[col])
                 if col == 0:
-                    ax.set_ylabel(f"{style.ARM_LABEL[arm]}\n{ylabel}", fontsize=8)
+                    ax.set_ylabel(f"{style.ARM_LABEL.get(arm, arm)}\n{ylabel}", fontsize=8)
                 if row == len(arms) - 1:
                     ax.set_xlabel("width D")
-                if col == 3:
+                if col == n_cols - 1:
                     ax.legend(fontsize=6, loc="best")
         fig.suptitle(f"Coordinate check [{metric}] ({args.precision}, {args.scale_mode}); eta0: " +
-                     ", ".join(f"{style.ARM_LABEL[x]}={DEFAULT_ETA[x]}" for x in arms), fontsize=9)
+                     ", ".join(f"{style.ARM_LABEL.get(x, x)}={etas[x]}" for x in arms), fontsize=9)
         fig.tight_layout()
         out_path = os.path.join(args.out_dir, f"{metric}_{tag}.png")
         fig.savefig(out_path)

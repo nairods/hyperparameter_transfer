@@ -106,7 +106,7 @@ def main():
     fig, axes = plt.subplots(1, len(SETTINGS), figsize=(3.9 * len(SETTINGS), 3.7), squeeze=False)
     for ax, (prec, mode) in zip(axes[0], SETTINGS):
         for arm in style.ARM_ORDER:
-            color = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
+            color = style.arm_color(arm)
             for version, ls in (("v2", "-"), ("v1", "--")):
                 optima = opts[version]
                 optima = optima[(optima.arm == arm) & (optima.precision == prec)
@@ -147,11 +147,13 @@ def main():
         large_widths = [w for w in LARGE if w in optima.index]
         eta_inf = float(np.exp(np.mean(np.log(optima.loc[large_widths, "eta_star"]))))
         means = variant_runs.groupby(["width", "eta0"])["final_val_loss"].mean().reset_index()
+        # eta*(D=32); NaN if missing or not fitted (then no penalty: argmin would pick the smallest LR)
+        eta_32 = optima.loc[32, "eta_star"] if 32 in optima.index else np.nan
         for width, width_means in means.groupby("width"):
             etas = width_means.eta0.values
             # grid LR nearest to eta*(D=32), and the loss penalty of using it at this width
-            eta_from_32 = (etas[np.argmin(np.abs(np.log2(etas) - np.log2(optima.loc[32, "eta_star"])))]
-                           if 32 in optima.index else np.nan)
+            eta_from_32 = (etas[np.argmin(np.abs(np.log2(etas) - np.log2(eta_32)))]
+                           if np.isfinite(eta_32) else np.nan)
             penalty = (width_means[width_means.eta0 == eta_from_32]["final_val_loss"].iloc[0]
                        - width_means.final_val_loss.min() if np.isfinite(eta_from_32) else np.nan)
             rows.append({"variant": name, "width": width, "eta_star": optima.loc[width, "eta_star"],

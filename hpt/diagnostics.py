@@ -4,7 +4,8 @@ scales and activations, per trainable variable and per layer, for scaling plots 
 Recorded at diagnostic steps (steps 0-9, the first step after epochs 1 and 5, and the last step):
   per trainable variable: kind (kernel / bias / kernel_bw / activation_bw / other), layer index,
       RMS of value, gradient and update (value after - before the step), relative update
-  per dense layer: RMS of the layer input h, of dL/dh and (plain MLP) of dL/dz;
+  per dense layer: RMS of the layer input h, of dL/dh and (MLP / ResMLP) of dL/dz, where h is
+      the true input of the layer (ResMLP: act of the residual stream, see ResMLP.layer_inputs);
       quantiser scale (QKeras auto scale mean and its relative change in this step, BitNet beta,
       HGQ mean kernel bit-width) and the fraction of quantised weights whose code changed
 
@@ -80,7 +81,8 @@ def make_diag_step(model, group_list, loss_fn, hgq, weight_decay, kernels):
     dense_layers = model.dense_layers
     all_vars = [v for _, _, vs in group_list for v in vs]
     var_meta = [(var_kind(v), var_layer(v, dense_layers)) for v in all_vars]
-    has_act = hasattr(model, "_act")     # MLP / ResMLP (hidden = pre-activations); HGQMLP has none
+    # MLP / ResMLP (hidden = dense-layer outputs, layer inputs from model.layer_inputs); HGQMLP has none
+    has_act = hasattr(model, "layer_inputs")
 
     def step(x, y, lr_factor_t):
         for opt, base_lr, _ in group_list:
@@ -113,16 +115,19 @@ def make_diag_step(model, group_list, loss_fn, hgq, weight_decay, kernels):
                              "grad_rms": rms(grad.numpy()) if grad is not None else float("nan"),
                              "upd_rms": rms(update), "rel_upd": rms(update) / max(rms(value_before), 1e-30)})
         rec_layers = []
+        # true layer inputs h: plain MLP [x, act(z_1), ...]; ResMLP [x, act(h_0), act(h_1), ...] with
+        # the residual stream h_i (not act(z_i), the branch output)
+        layer_inputs = model.layer_inputs(x, hidden) if has_act else None
         for layer_idx, layer in enumerate(dense_layers):
-            # layer input h: x for the first layer; plain MLP: act(z_{i-1}); HGQ: output of layer i-1
-            if layer_idx == 0:
+            # layer input h: MLP / ResMLP from layer_inputs; HGQ: x, then the output of layer i-1
+            if has_act:
+                layer_input = layer_inputs[layer_idx].numpy()
+            elif layer_idx == 0:
                 layer_input = x.numpy()
-            elif has_act:
-                layer_input = model._act(hidden[layer_idx - 1], layer_idx - 1).numpy()
             else:
                 layer_input = hidden[layer_idx - 1].numpy()
             g_out = g_hidden[layer_idx]
-            if has_act:   # g_out = dL/dz_i ; dL/dh_i = dL/dz_i (multiplier W_q)^T
+            if has_act:   # g_out = dL/dz_i (gradient at the layer output); dL/dh_i = dL/dz_i (multiplier W_q)^T
                 w_eff = layer.rule.multiplier * layer.quantized_kernel()
                 grad_input = (g_out @ tf.transpose(w_eff)).numpy() if g_out is not None else None
                 grad_pre = g_out.numpy() if g_out is not None else None

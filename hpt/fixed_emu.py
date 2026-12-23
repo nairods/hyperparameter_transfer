@@ -28,6 +28,9 @@ Overflow modes: WRAP (default) keeps the low W bits (two's complement: mask, the
 SAT / SAT_SYM clip to the range (SAT_SYM: symmetric for signed types), SAT_ZERO sets overflows to 0.
 
 hls_eval checks it against hls4ml's compiled predict on a subsample of every model (must be equal).
+Before any event is computed, _plan checks statically (from the input and weight types and the fan-in)
+that no product or sum can leave int64 (about W_x + W_w + log2 fan_in bits must stay below 62), and
+raises OverflowError otherwise; this project's models and policies need at most 57 bits up to width 1024.
 
 Usage::
 
@@ -109,6 +112,30 @@ def _kernel():
     return _LIB
 
 
+def _max_abs(k):
+    """largest |k| of an integer array as a Python int (no int64 overflow at -2^63)"""
+    return max(-int(k.min()), int(k.max()), 0) if k.size else 0
+
+
+def _check_int64(max_x, max_w, n_in, shift, name):
+    """OverflowError unless the integer arithmetic of one dense layer stays inside int64.
+
+    max_x, max_w: largest |x| and |w| (Python ints: the bounds themselves never overflow); n_in: number
+    of products per sum; shift > 0: every product is rounded right by `shift` bits before the sum (slow
+    path, C kernel); shift <= 0: exact products, the sum is shifted left by -shift bits (fast path).
+    Needs every product < 2^63 and every (shifted) sum < 2^62, so that adding the bias (an accumulator
+    value, |b| <= 2^61 because accumulators have at most 62 bits) cannot overflow either.
+    A rounded product has |round(p / 2^shift)| <= ceil(max_x * max_w / 2^shift).
+    """
+    max_prod = max_x * max_w
+    max_sum = n_in * (-(-max_prod >> shift) if shift > 0 else max_prod << -shift)
+    if max_prod >= 1 << 63 or max_sum >= 1 << 62:
+        raise OverflowError(
+            f"{name}: int64 emulation could overflow: |x| <= {max_x}, |w| <= {max_w}, {n_in} inputs, "
+            f"shift {shift}: products up to 2^{max_prod.bit_length()} (limit 2^63), sums up to "
+            f"2^{max_sum.bit_length()} (limit 2^62); use narrower input / weight / accumulator types")
+
+
 def dense_round(xk, wk, s, mode):
     """sum_i round_shift(x[r, i] * w[i, j], s, mode) for every event r (exact int64).
 
@@ -118,9 +145,14 @@ def dense_round(xk, wk, s, mode):
 
     Returns:
         int64 array (n_events, n_out).
+
+    Raises OverflowError if a product or a sum of rounded products could leave int64 (C signed
+    overflow is undefined; a wrapped product would be rounded wrongly). The check uses the largest
+    |x| and |w| present (cheap); _plan checks the same statically from the types before any event.
     """
     x = np.ascontiguousarray(xk, np.int64)
     w = np.ascontiguousarray(wk, np.int64)
+    _check_int64(_max_abs(x), _max_abs(w), x.shape[1], int(s), "dense_round")
     out = np.empty((x.shape[0], w.shape[1]), np.int64)
     int64_ptr = ctypes.POINTER(ctypes.c_int64)
     _kernel().dense_round(x.ctypes.data_as(int64_ptr), w.ctypes.data_as(int64_ptr),
@@ -165,6 +197,11 @@ class FixedType:
     @property
     def hi(self):
         return (1 << (self.w - 1)) - 1 if self.signed else (1 << self.w) - 1
+
+    @property
+    def max_abs(self):
+        """largest |k| of a stored value (every cast ends with the O mode, so values stay in [lo, hi])"""
+        return max(-self.lo, self.hi)
 
     def overflow(self, k):
         """Apply the O mode to integers k already in units 2^-f (returns k unchanged if in range)."""
@@ -255,8 +292,8 @@ def _dense(xk, fx, wk, fw, bk, fb, acc_t, res_t, stats=None, name=None):
     if acc_t.f >= f_prod:                        # every product exact on the accumulator grid
         # Fast path: sum the exact products with a BLAS matmul in float64. Every partial sum is an
         # integer bounded by max|x| * max_j sum_i |w_ij|, so it is exact while that bound fits the
-        # 53-bit mantissa (checked against 2^52 for margin; else int64 matmul). WRAP accumulation is
-        # modular, so summing first and wrapping once is identical.
+        # 53-bit mantissa (checked against 2^52 for margin; else int64 matmul, which _plan has checked
+        # cannot overflow). WRAP accumulation is modular, so summing first and wrapping once is identical.
         bound = np.abs(xk).max(initial=0) * np.abs(wk).sum(axis=0).max(initial=0)
         if bound < 2 ** 52:
             acc_sum = (xk.astype(np.float64) @ wk.astype(np.float64)).astype(np.int64)
@@ -282,14 +319,24 @@ def _layer_types(layer):
             FixedType(layer.types["accum_t"].precision))
 
 
+def _check_input_first(layers):
+    """ValueError unless the graph starts with its Input layer (the emulator follows one chain from it)."""
+    if not layers or layers[0].class_name not in ("Input", "InputLayer"):
+        first = f"{layers[0].class_name} '{layers[0].name}'" if layers else "no layers"
+        raise ValueError(f"fixed_emu needs an hls4ml graph whose first layer is its Input layer, got {first}")
+
+
 def truncating_products(hm):
     """products per event that need per-product rounding (the slow path of the emulator)
 
     hm: converted hls4ml ModelGraph. A Dense layer is on the slow path when its accumulator has fewer
     fractional bits than input + weight (typically FP32 models under narrow policies).
+    Raises ValueError if the first layer is not the Input layer (no input type to start from).
     """
+    layers = list(hm.get_layers())
+    _check_input_first(layers)
     n_slow, f_in = 0, None
-    for layer in hm.get_layers():
+    for layer in layers:
         out_t = FixedType(layer.get_output_variable().type.precision)
         if layer.class_name == "Dense":
             weight_t, _, accum_t = _layer_types(layer)
@@ -304,9 +351,15 @@ def _plan(hm):
 
     Returns a list of tuples (kind, layer name, output FixedType, ...):
         ("input", name, out_t), ("dense", name, out_t, wk, fw, bk, fb, accum_t), ("act", name, out_t, act).
+
+    Checks, before any event is computed: the graph starts with its Input layer (ValueError), and no
+    Dense layer can overflow int64 (OverflowError, _check_int64 with the largest |x| of the input type
+    and |w| of the weight type, i.e. about 2^(W_x + W_w + log2 fan_in) on the fast path).
     """
-    ops = []
-    for layer in hm.get_layers():
+    layers = list(hm.get_layers())
+    _check_input_first(layers)
+    ops, in_t = [], None                         # in_t: type of the tensor entering the next layer
+    for layer in layers:
         cls = layer.class_name
         out_t = FixedType(layer.get_output_variable().type.precision)
         if cls in ("Input", "InputLayer"):
@@ -315,6 +368,9 @@ def _plan(hm):
             weight_t, bias_t, accum_t = _layer_types(layer)
             wk = weight_values(layer.weights["weight"], weight_t)
             bk = weight_values(layer.weights["bias"], bias_t).ravel()
+            # same path choice as _dense: shift > 0 rounds every product (C kernel), else exact products
+            _check_int64(in_t.max_abs, weight_t.max_abs, wk.size // bk.size, in_t.f + weight_t.f - accum_t.f,
+                         layer.name)
             ops.append(("dense", layer.name, out_t, wk.reshape(-1, bk.size), weight_t.f, bk, bias_t.f,
                         accum_t))
         elif cls in ("Activation", "ReLU"):
@@ -324,6 +380,7 @@ def _plan(hm):
             ops.append(("act", layer.name, out_t, act))
         else:
             raise NotImplementedError(f"layer class {cls}")
+        in_t = out_t
     return ops
 
 

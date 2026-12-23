@@ -16,16 +16,25 @@
 # jobs can read/write AFS and EOS with your credentials.
 set -e
 CONDOR_DIR=$(dirname "$(readlink -f "$0")")      # this script's directory (condor/ of the checkout)
+if [ "$#" -ne 1 ]; then echo "usage: condor/submit.sh sweeps/<name>.args" >&2; exit 1; fi
+if [ ! -f "$1" ]; then echo "error: args file $1 not found" >&2; exit 1; fi
+# sweep.sub always transfers site.env to the job and run.sh needs HPT_PROJECT etc. from it: without it
+# every job would fail on the worker node, so stop here instead
+if [ ! -f "$CONDOR_DIR/site.env" ]; then
+  echo "error: $CONDOR_DIR/site.env not found: create condor/site.env from site.env.example" \
+       "(HPT_PROJECT=..., HPT_XRD_BASE=..., see condor/README.md)" >&2
+  exit 1
+fi
 ARGS_FILE=$(readlink -f "$1")
-SWEEP_NAME=$(basename "$ARGS_FILE" .args)
-[ -f "$CONDOR_DIR/site.env" ] && source "$CONDOR_DIR/site.env"
+SWEEP_NAME=$(basename "$ARGS_FILE" .args)        # condor batch name hpt_<name> (sweeps/make_sweep.py checks it)
+source "$CONDOR_DIR/site.env"
 LOGDIR=${HPT_LOGDIR:-$HOME/hpt_condor_logs}/$SWEEP_NAME
 mkdir -p "$LOGDIR"
 N_JOBS=$(grep -c . "$ARGS_FILE" || true)          # non-empty lines (grep -c exits 1 on zero matches)
 if [ "$N_JOBS" = "0" ]; then echo "nothing to submit"; exit 0; fi
 # copies, not links: the submitted jobs must not change if the checkout is edited afterwards
 cp "$CONDOR_DIR/run.sh" "$LOGDIR/run.sh"; chmod +x "$LOGDIR/run.sh"
-[ -f "$CONDOR_DIR/site.env" ] && cp "$CONDOR_DIR/site.env" "$LOGDIR/site.env"
+cp "$CONDOR_DIR/site.env" "$LOGDIR/site.env"
 cp "$ARGS_FILE" "$LOGDIR/jobs.args"
 cp "$CONDOR_DIR/sweep.sub" "$LOGDIR/sweep.sub"
 cd "$LOGDIR"

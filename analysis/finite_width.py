@@ -169,7 +169,7 @@ def plot_ratio(all_tabs, out):
             arm_tab = tab[tab.arm == arm].sort_values("width")
             if arm_tab.empty:
                 continue
-            color = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
+            color = style.arm_color(arm)
             x_offset = 1 + 0.04 * (i - 2)   # small horizontal shift per arm so error bars do not overlap
             d_c = arm_tab["D_c"].iloc[0]
             d_c = int(d_c) if pd.notna(d_c) else None

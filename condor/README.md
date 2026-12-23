@@ -55,7 +55,9 @@ condor_q                                              # batch name hpt_<name>
 rest into the arguments of `run.sh`. Jobs request 4 CPUs and 6 GB of memory and are retried up to
 twice (`max_retries`) if `run.sh` exits non-zero.
 
-If an args file is empty (everything done) `submit.sh` prints `nothing to submit`.
+If an args file is empty (everything done) `submit.sh` prints `nothing to submit`. Without
+`condor/site.env` it stops before submitting anything (`sweep.sub` always transfers `site.env`, and
+`run.sh` needs `HPT_PROJECT` / `HPT_XRD_BASE` from it): create it from `site.env.example` first.
 
 ## What `run.sh` does on the worker node
 
@@ -65,10 +67,14 @@ If an args file is empty (everything done) `submit.sh` prints `nothing to submit
    with `xrdcp`, retrying up to 5 times; unpacks the env, activates it and runs `conda-unpack`.
 3. Sets the thread counts (`HPT_THREADS`, `OMP_NUM_THREADS`, `TF_NUM_INTRAOP_THREADS`) to the
    slot's CPU count, disables `.pyc` writing into the shared checkout, and `cd`s to `HPT_PROJECT`.
-4. For `--chunk FILE`, runs every line of the chunk file as `python -m hpt.train <line> --data
-   <local dataset>`, each with up to 3 attempts. A line starting with `--module M` runs
-   `python -m M` instead (used for `hpt.hls_eval`, see `sweeps/make_hls_eval.py`). Without
-   `--chunk`, the arguments are treated as a single such line.
+4. For `--chunk FILE`, runs every line of (a local copy of) the chunk file as
+   `python -m hpt.train <line> --data <local dataset>`, each with up to 3 attempts. A line starting
+   with `--module M` runs `python -m M` instead (used for `hpt.hls_eval`, see
+   `sweeps/make_hls_eval.py`). Without `--chunk`, the arguments are treated as a single such line.
+   A line is split into arguments at spaces and tabs only: no quoting, no glob expansion (`[64]` or
+   `*` stay literal), so an argument cannot contain whitespace. Blank lines are skipped; a last
+   line without a trailing newline is ignored (the generators always end the file with one). The
+   runs get `/dev/null` as stdin, so they cannot consume the rest of the chunk file.
 5. Prints `end <date>, failed runs: <n>` and exits 1 if any run failed, so condor retries the job;
    runs that already wrote their result are skipped on the retry.
 
@@ -99,7 +105,9 @@ through the EOS fuse mount.
   `tomorrow` 1 day) is chosen per chunk from the estimated cost; force one with `HPT_FLAVOUR` when
   jobs hit the wall-time limit.
 - **Do not regenerate a sweep while its jobs are queued or running**: the chunk files are rewritten
-  and queued jobs would pick up the new contents.
+  and queued jobs would pick up the new contents. The generators check this with `condor_q` (batch
+  name `hpt_<sweep>`) and refuse unless given `--force` / `HPT_FORCE_REWRITE=1`, see
+  [`../sweeps/README.md`](../sweeps/README.md#do-not-regenerate-a-sweep-while-its-jobs-are-queued).
 - **Kerberos / AFS.** Submit from lxplus with a valid Kerberos ticket (`klist`; renew with `kinit`).
   HTCondor at CERN forwards your credentials to the jobs, which need them to write their logs on
   AFS and to read/write EOS. Jobs submitted with an expired ticket can fail to access AFS / EOS.

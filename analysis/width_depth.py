@@ -13,6 +13,8 @@ Figures (plots/width_depth/):
   best_loss_heatmap.png    best val loss per cell
   eta_star_lines.png       eta* vs D, one line per L (the slopes along depth are only in slopes.csv)
   slopes.csv, optima.csv, penalties.csv, summary.json
+summary.json: max_penalty_* / mean_penalty_* are taken over the cells where the transferred LR did not
+diverge; n_diverged_cells_* counts the cells where it did (penalty inf in penalties.csv).
 
 python -m analysis.width_depth
 """
@@ -71,8 +73,8 @@ def penalties(df, opt):
     """Transfer penalty of eta*(SRC) in every (width, depth) cell, per (vname, precision).
 
     The grid LR nearest (in log2) to eta*(SRC) is used; penalty = its seed-mean val loss minus the
-    cell's best, or inf if that run diverged. Columns: vname, precision, width, depth, eta_src,
-    eta_used, loss_transfer, loss_best, penalty.
+    cell's best, or inf if that run diverged (NaN, with eta_used NaN, if eta*(SRC) itself is NaN).
+    Columns: vname, precision, width, depth, eta_src, eta_used, loss_transfer, loss_best, penalty.
     """
     rows = []
     for (vname, prec), runs in df.groupby(["vname", "precision"]):
@@ -83,8 +85,12 @@ def penalties(df, opt):
         eta_src = float(source.eta_star.iloc[0])
         means = runs.groupby(["width", "depth", "eta0"]).final_val_loss.mean().reset_index()
         for (w, L), cell in means.groupby(["width", "depth"]):
-            j = int(np.argmin(np.abs(np.log2(cell.eta0.values) - math.log2(eta_src))))
             best = np.nanmin(cell.final_val_loss.values)
+            if not np.isfinite(eta_src):   # argmin would silently pick the smallest LR
+                rows.append({"vname": vname, "precision": prec, "width": w, "depth": L, "eta_src": eta_src,
+                             "eta_used": np.nan, "loss_transfer": np.nan, "loss_best": best, "penalty": np.nan})
+                continue
+            j = int(np.argmin(np.abs(np.log2(cell.eta0.values) - math.log2(eta_src))))
             loss_transfer = cell.final_val_loss.values[j]
             rows.append({"vname": vname, "precision": prec, "width": w, "depth": L, "eta_src": eta_src,
                          "eta_used": cell.eta0.values[j], "loss_transfer": loss_transfer, "loss_best": best,
@@ -259,13 +265,16 @@ def main():
     for (vname, prec), variant_pen in pen.groupby(["vname", "precision"]):
         target = variant_pen[(variant_pen.width == TGT[0]) & (variant_pen.depth == TGT[1])]
         summary[f"penalty_{vname}_{prec}_at_{TGT}"] = float(target.penalty.iloc[0]) if len(target) else None
-        # max / mean over cells ignore cells where the transferred LR diverged (penalty inf)
+        # max / mean over cells ignore cells where the transferred LR diverged (penalty inf); those are
+        # counted separately, so that the worst case is not understated
         summary[f"max_penalty_{vname}_{prec}"] = float(variant_pen.penalty.replace(np.inf, np.nan).max())
         summary[f"mean_penalty_{vname}_{prec}"] = float(variant_pen.penalty.replace(np.inf, np.nan).mean())
+        summary[f"n_diverged_cells_{vname}_{prec}"] = int(np.isinf(variant_pen.penalty).sum())
     for (vname, prec, along), variant_slopes in slope_table.groupby(["vname", "precision", "along"]):
         summary[f"slope_{along}_{vname}_{prec}"] = {
             int(at): round(float(slope), 3) for at, slope in zip(variant_slopes["at"], variant_slopes.slope)}
-    json.dump(summary, open(os.path.join(OUT, "summary.json"), "w"), indent=1)
+    with open(os.path.join(OUT, "summary.json"), "w") as f:
+        json.dump(summary, f, indent=1)
     print(json.dumps(summary, indent=1))
 
 

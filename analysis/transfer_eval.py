@@ -7,6 +7,7 @@ Reads results/<sweep>/*.json directly (default sweep transfer_eval, or v2_transf
 sweeps/make_transfer_eval.py), because it needs the half-epoch validation checkpoints (history.evals):
   tag "transfer32": eta* tuned at D=32 used at every width
   tag "own":        each width's own eta* (per-width-tuned reference)
+The source width is the number at the end of --source-tag ("transfer32" -> 32; 32 if there is none).
 
 Outputs (plots/<sweep>/):
   perf_test_acc.png, perf_test_auc.png       test accuracy / macro AUC vs width, with literature baselines
@@ -21,6 +22,7 @@ import argparse
 import glob
 import json
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -38,6 +40,12 @@ SETTINGS = [("fp32", "latent"), ("fixed8", "latent"), ("fixed8", "auto"), ("fixe
             ("fixed4", "auto")]
 
 
+def source_width(source_tag, default=32):
+    """Width the LR was tuned at, from the trailing number of the source tag ("transfer32" -> 32)."""
+    match = re.search(r"(\d+)$", source_tag)
+    return int(match.group(1)) if match else default
+
+
 def setting_label(prec, mode):
     """Panel title for a (precision, scale_mode) setting."""
     return "FP32" if prec == "fp32" else f"{prec}, scale '{mode}'"
@@ -48,11 +56,16 @@ def load(sweep):
 
     Columns: arm, width, precision, scale_mode, eta0, seed, tag, diverged, test_acc, test_auc, val_acc,
     val_auc (final validation metrics; NaN for diverged runs) and the validation checkpoints as lists
-    ev_epoch (epoch fraction), ev_acc, ev_auc.
+    ev_epoch (epoch fraction), ev_acc, ev_auc. Raises FileNotFoundError without results/<sweep>/.
     """
+    res_dir = os.path.join(PROJECT_DIR, "results", sweep)
+    if not os.path.isdir(res_dir):
+        raise FileNotFoundError(f"{res_dir} not found: transfer_eval needs the raw run JSONs (validation "
+                                f"checkpoints), which are not in git")
     rows = []
-    for path in glob.glob(os.path.join(PROJECT_DIR, "results", sweep, "*.json")):
-        run = json.load(open(path))
+    for path in glob.glob(os.path.join(res_dir, "*.json")):
+        with open(path) as fh:
+            run = json.load(fh)
         cfg = run["config"]
         evals = run["history"].get("evals") or []
         rows.append({
@@ -96,7 +109,11 @@ def _legend(axes, extra=()):
 
 
 def plot_perf(df, metric, out, source_tag):
-    """Test `metric` ("acc" or "auc") vs width, transferred LR (solid) vs own LR (dashed), saved to `out`."""
+    """Test `metric` ("acc" or "auc") vs width, transferred LR (solid) vs own LR (dashed), saved to `out`.
+
+    The "own" curve includes the `source_tag` runs at the source width (source_width(source_tag)), where
+    the transferred LR is that width's own eta*.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -106,19 +123,21 @@ def plot_perf(df, metric, out, source_tag):
     fig, axes = plt.subplots(1, len(settings), figsize=(3.9 * len(settings), 3.6), sharey=True,
                              squeeze=False)
     col = f"test_{metric}"
+    d_source = source_width(source_tag)
     for ax, (prec, mode) in zip(axes[0], settings):
         sub = df[(df.precision == prec) & (df.scale_mode == mode)]
         for arm in style.ARM_ORDER:
             # (the third tuple entry is not used: the line-style key is added by _legend below)
-            for tag, ls, _ in ((source_tag, "-", r"$\eta^*_{32}$ transferred"), ("own", "--", "own $\\eta^*$")):
+            for tag, ls, _ in ((source_tag, "-", rf"$\eta^*_{{{d_source}}}$ transferred"),
+                               ("own", "--", "own $\\eta^*$")):
                 runs = sub[(sub.arm == arm) & (sub.tag == tag)]
                 if tag == "own":   # at the source width "own" == transferred
                     runs = pd.concat([runs, sub[(sub.arm == arm) & (sub.tag == source_tag)
-                                                & (sub.width == 32)]])
+                                                & (sub.width == d_source)]])
                 if runs.empty:
                     continue
                 stats = runs.groupby("width")[col].agg(["mean", "std", "count"])
-                color = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
+                color = style.arm_color(arm)
                 ax.errorbar(stats.index, stats["mean"], yerr=stats["std"].fillna(0), ls=ls,
                             marker="o" if ls == "-" else None,
                             ms=4, capsize=2, color=color, alpha=1 if ls == "-" else 0.7,
@@ -134,7 +153,7 @@ def plot_perf(df, metric, out, source_tag):
     low = np.nanpercentile(df[col], 3)
     axes[0, 0].set_ylim(min(low, min(y for y, _ in BASELINES[metric])) - 0.004, np.nanmax(df[col]) + 0.002)
     axes[0, 0].set_ylabel(f"test {metric.upper() if metric == 'auc' else 'accuracy'}")
-    _legend(axes, extra=[("-", r"$\eta^*$ from D=32 (transferred)"), ("--", r"each width's own $\eta^*$")])
+    _legend(axes, extra=[("-", rf"$\eta^*$ from D={d_source} (transferred)"), ("--", r"each width's own $\eta^*$")])
     fig.suptitle(f"Test {metric} after 15 epochs vs width (mean ± std over seeds)", fontsize=10)
     fig.tight_layout()
     fig.savefig(out)
@@ -165,7 +184,7 @@ def plot_time(df, metric, thr, out, source_tag, max_epoch=15):
             runs = sub[sub.arm == arm]
             if runs.empty:
                 continue
-            color = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
+            color = style.arm_color(arm)
             agg = runs.groupby("width")["t"].agg(["median", "min", "max"])
             agg["n_reached"] = runs.groupby("width")["t"].apply(lambda v: np.isfinite(v).sum())
             agg["n"] = runs.groupby("width")["t"].size()
@@ -192,7 +211,7 @@ def plot_time(df, metric, thr, out, source_tag, max_epoch=15):
     name = f"val accuracy ≥ {thr:.1%}" if metric == "acc" else f"val AUC ≥ {thr:.3f}"
     axes[0, 0].set_ylabel(f"epochs until {name}")
     _legend(axes)
-    fig.suptitle(f"Time to threshold ({name}) with the LR transferred from D=32 "
+    fig.suptitle(f"Time to threshold ({name}) with the LR transferred from D={source_width(source_tag)} "
                  f"(median, min–max over seeds; 15-epoch cosine schedule)", fontsize=10)
     fig.tight_layout()
     fig.savefig(out)

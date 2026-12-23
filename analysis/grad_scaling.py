@@ -1,7 +1,8 @@
 """Study 3: sizes of gradients, updates, activations and quantiser scales vs width (--diag runs).
 
 Reads results/<sweep>/*.json (default sweep grad_scaling: runs trained with --diag, which log per-step
-diagnostics in history["diag"]), cached as results/_cache/diag_<sweep>.pkl.
+diagnostics in history["diag"]), cached as results/_cache/diag_<sweep>.pkl. Without results/<sweep>/
+the cache is used if it exists (the summary CSV results/<sweep>.csv has no per-step diagnostics).
 Question: do the measured per-layer quantities scale with width as the parametrisation predicts,
 also under quantisation (e.g. does the fraction of quantised weights that change per step shrink
 with width)?
@@ -65,19 +66,26 @@ def load(sweep):
     """Long-format table of the diag records: one row per (run, step, quantity, layer).
 
     Columns: setting, arm, width, seed, snap, step, what ("kernel.grad_rms", "layer.act_rms", ...),
-    layer (index), value. Only steps that belong to a snapshot are kept.
+    layer (index), value. Only steps that belong to a snapshot are kept. Raises FileNotFoundError if
+    neither results/<sweep>/ nor a current cache exists.
     """
     res_dir = os.path.join(PROJECT_DIR, "results", sweep)
     cache = os.path.join(PROJECT_DIR, "results", "_cache", f"diag_{sweep}.pkl")
-    if os.path.exists(cache) and os.path.getmtime(cache) > os.path.getmtime(res_dir):
+    have_raw = os.path.isdir(res_dir)
+    if os.path.exists(cache) and (not have_raw or os.path.getmtime(cache) > os.path.getmtime(res_dir)):
         df = pd.read_pickle(cache)
         if df.attrs.get("v") == CACHE_V:
             return df
+    if not have_raw:
+        raise FileNotFoundError(
+            f"{res_dir} not found and no cache {cache} (version {CACHE_V}): grad_scaling needs the raw run "
+            f"JSONs (per-step diagnostics), which are not in git")
     rows = []
     for fname in os.listdir(res_dir):
         if not fname.endswith(".json"):
             continue
-        run = json.load(open(os.path.join(res_dir, fname)))
+        with open(os.path.join(res_dir, fname)) as fh:
+            run = json.load(fh)
         cfg = run["config"]
         base = {"setting": setting_label(cfg), "arm": cfg["arm"], "width": cfg["width"], "seed": cfg["seed"]}
         for rec in run["history"].get("diag", []):

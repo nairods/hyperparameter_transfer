@@ -178,6 +178,36 @@ def lr_factor(step, total, warmup_frac, final_frac, schedule="warmup_cosine"):
 
 
 
+def n_dense_layers(args):
+    """Number of dense layers of the (MLP) model of a run: hidden layers + readout, i.e.
+    len(--hidden-dims) + 1 for a tapered net and --depth + 1 otherwise."""
+    if args.hidden_dims:
+        from .parametrization import scaled_hidden_dims
+        return len(scaled_hidden_dims(args.hidden_dims, args.width)) + 1
+    return args.depth + 1
+
+
+# options that hpt.model.build_resmlp does not implement: (description, test on the parsed args)
+RESMLP_UNSUPPORTED = (
+    ("--norm rms", lambda a: a.norm != "none"),
+    ("--no-bias", lambda a: a.no_bias),
+    ("--range-mode calib", lambda a: a.range_mode == "calib"),
+    ("--hidden-dims", lambda a: bool(a.hidden_dims)),
+    ("--precision hgq", lambda a: a.precision == "hgq"),
+    ("--save-calib", lambda a: bool(getattr(a, "save_calib", None))),
+)
+
+
+def check_args(args):
+    """Raise ValueError for option combinations that are not implemented (instead of silently
+    ignoring them): for --arch resmlp every option in RESMLP_UNSUPPORTED."""
+    if getattr(args, "arch", "mlp") == "resmlp":
+        unsupported = [name for name, is_set in RESMLP_UNSUPPORTED if is_set(args)]
+        if unsupported:
+            raise ValueError(f"--arch resmlp does not implement {', '.join(unsupported)} "
+                             "(hpt.model.build_resmlp); use --arch mlp or drop these options")
+
+
 def load_calib(args):
     """Calibration data for range_mode calib (None, None otherwise).
 
@@ -192,7 +222,7 @@ def load_calib(args):
                                                  f"{args.arm}_D{calib_width}.npz")
     calib_npz = np.load(calib_path)
     calib = []
-    for i in range(args.depth + 1):
+    for i in range(n_dense_layers(args)):
         kernel = calib_npz[f"kernel_{i}"]
         # the stored kernel may be a subsample, so prefer the saved true absmax if present
         entry = {"kernel": kernel, "rule": args.calib_rule,
@@ -212,8 +242,10 @@ def build_model(args, n_out, calib=None):
 
     args: parsed hpt.train arguments. n_out: 5 (multiclass) or 1 (binary task).
     calib: output of load_calib (MLP only). Returns (model, layer_info).
+    Raises ValueError for unimplemented option combinations (check_args).
     """
     from .model import build_mlp
+    check_args(args)
     hgq = args.precision == "hgq"
     if hgq:
         from .hgq_layers import build_hgq_mlp
@@ -227,10 +259,13 @@ def build_model(args, n_out, calib=None):
     elif args.arch == "resmlp":
         from .model import build_resmlp
         model, layer_info = build_resmlp(args.arm, args.width, args.depth, args.precision,
-                                         args.scale_mode, args.d_base, args.seed,
+                                         args.scale_mode, args.d_base, args.seed, n_out=n_out,
                                          umup_input_lr=args.umup_input_lr,
                                          depth_scaling=args.depth_scaling, depth_base=args.depth_base,
-                                         mup_readout=args.mup_readout)
+                                         mup_readout=args.mup_readout,
+                                         readout_zero_init=args.readout_zero_init,
+                                         hidden_lr_exp=args.hidden_lr_exp,
+                                         latent_scale=args.latent_scale)
     else:
         model, layer_info = build_mlp(args.arm, args.width, args.depth, args.precision,
                                       args.scale_mode, args.d_base, args.seed,
@@ -248,6 +283,7 @@ def main(argv=None):
     args = parse_args(argv)
     if args.precision == "fp32":
         args.range_mode = "init"   # no quantisers -> irrelevant
+    check_args(args)           # fail early on unimplemented option combinations
     cfg = {k: getattr(args, k) for k in CONFIG_KEYS}
     rid = run_id(cfg)          # also the prefix of the per-epoch log lines
     out_dir = os.path.join(args.out_dir, args.sweep)
@@ -261,7 +297,6 @@ def main(argv=None):
         tf.config.threading.set_intra_op_parallelism_threads(args.threads)
         tf.config.threading.set_inter_op_parallelism_threads(min(2, args.threads))
     from .data import load
-    from .model import build_mlp
 
     tf.random.set_seed(args.seed)
     np.random.seed(args.seed)
@@ -379,8 +414,9 @@ def main(argv=None):
 
     # transition rates (Lee et al.): code changes per step, measured in tr_window-step windows that
     # start at 2 %, 25 %, 50 %, 75 % and 98 % of training (codes are only read inside the windows,
-    # because reading them every step would be slow)
-    tr_starts = sorted({min(total_steps - args.tr_window, max(0, int(f * total_steps)))
+    # because reading them every step would be slow); a run shorter than one window has a single
+    # window starting at step 0
+    tr_starts = sorted({max(0, min(total_steps - args.tr_window, int(f * total_steps)))
                         for f in (0.02, 0.25, 0.5, 0.75, 0.98)}) if quantized_layers else []
     tr_windows = {s: [] for s in tr_starts}
 

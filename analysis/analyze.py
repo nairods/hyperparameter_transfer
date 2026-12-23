@@ -24,6 +24,8 @@ import glob
 import json
 import math
 import os
+import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -35,6 +37,9 @@ CFG_COLS = ["arm", "width", "depth", "precision", "scale_mode", "eta0", "seed", 
             "adam_eps", "mup_readout", "norm", "weight_decay", "no_bias", "range_mode", "calib_width",
             "calib_what", "calib_rule"]
 CACHE_VERSION = 5   # bump when collect() output columns change
+# defaults collect() fills in for options that older runs predate (all other missing CFG_COLS stay empty)
+CFG_DEFAULTS = {"arch": "mlp", "depth_scaling": "none", "umup_input_lr": "const", "mup_readout": "legacy",
+                "tag": ""}
 
 
 def arm_label(cfg):
@@ -63,7 +68,9 @@ def collect(sweep):
     grid stays complete and the divergence edge is visible.
 
     The result is cached as results/<sweep>.csv and reused while it is newer than the raw-result
-    directory and was written with the current CACHE_VERSION.
+    directory and was written with the current CACHE_VERSION. Without the raw-result directory (a
+    fresh clone) the CSV is used whatever its version; an older one gives a warning on stderr, and
+    columns that its collect() did not have yet are added (CFG_DEFAULTS, else NaN).
     """
     if "," in sweep:
         parts = [collect(part) for part in sweep.split(",")]
@@ -78,9 +85,21 @@ def collect(sweep):
         if "_cache_v" in df.columns and (df["_cache_v"] == CACHE_VERSION).all():
             df["tag"] = df["tag"].fillna("")
             return df
+        if not os.path.isdir(res_dir):
+            # nothing to rebuild from: use the old cache, with the newer columns added
+            versions = sorted(df["_cache_v"].dropna().astype(str).unique()) if "_cache_v" in df.columns else []
+            print(f"warning: {cache} was written by an older collect() (cache version "
+                  f"{', '.join(versions) or 'none'}, current {CACHE_VERSION}) and results/{sweep}/ is absent: "
+                  f"using it as is, columns added since are filled with defaults / NaN", file=sys.stderr)
+            for col in CFG_COLS:
+                if col not in df.columns:
+                    df[col] = CFG_DEFAULTS.get(col, np.nan)
+            df["tag"] = df["tag"].fillna("")
+            return df
     rows = []
     for path in glob.glob(os.path.join(res_dir, "*.json")):
-        run = json.load(open(path))
+        with open(path) as fh:
+            run = json.load(fh)
         row = {k: run["config"].get(k) for k in CFG_COLS}
         row["arm"] = arm_label(run["config"])
         row["arch"] = row.get("arch") or "mlp"
@@ -180,7 +199,9 @@ def optimum_table(df, group_cols, metric="final_val_loss", n_boot=200, seed=0):
         if n_seed_cols > 1:
             for _ in range(n_boot):
                 cols = rng.integers(0, n_seed_cols, n_seed_cols)
-                with np.errstate(all="ignore"):
+                # LR points without any finite loss in the resample give NaN (fit_optimum skips them)
+                with np.errstate(all="ignore"), warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)   # "Mean of empty slice"
                     boot_mean = np.nanmean(loss_by_eta_seed.values[:, cols], axis=1)
                 boots.append(math.log2(fit_optimum(etas, boot_mean)[0]))
         rows.append({**dict(zip(group_cols, key if isinstance(key, tuple) else (key,))),
@@ -195,8 +216,9 @@ def transfer_degradation(df, opt, group_cols, d_base, metric="final_val_loss"):
     """Loss at width D when using the eta* found at d_base (nearest grid point) minus the best at D.
 
     `opt` is the optimum_table() of `df`; `group_cols` must contain "width". Groups without a
-    d_base row in `opt` are skipped. Only LRs that were actually run are used (no interpolation),
-    so the penalty is >= 0.
+    d_base row in `opt` are skipped; if eta*(d_base) is NaN, eta_transfer, loss_transfer and
+    degradation are NaN. Only LRs that were actually run are used (no interpolation), so the penalty
+    is >= 0.
 
     Returns one row per (other group columns, width) with
       eta_transfer     grid LR nearest (in log2) to eta*(d_base)
@@ -217,6 +239,11 @@ def transfer_degradation(df, opt, group_cols, d_base, metric="final_val_loss"):
         eta_base = base["eta_star"].iloc[0]
         means = group.groupby(["width", "eta0"])[metric].mean().reset_index()
         for width, at_width in means.groupby("width"):
+            if not np.isfinite(eta_base):   # argmin would silently pick the smallest LR
+                rows.append({**dict(zip(other, key)), "width": width, "eta_transfer": np.nan,
+                             "loss_transfer": np.nan, "loss_best": np.nanmin(at_width[metric].values),
+                             "degradation": np.nan})
+                continue
             j = np.argmin(np.abs(np.log2(at_width["eta0"].values) - math.log2(eta_base)))
             rows.append({**dict(zip(other, key)), "width": width, "eta_transfer": at_width["eta0"].values[j],
                          "loss_transfer": at_width[metric].values[j],
@@ -305,7 +332,7 @@ def plot_optimum(opt, facet, out, title):
             # +-1 std in log2 space -> asymmetric error bars on the log axis
             std_octaves = optima["log2_eta_star_std"].fillna(0).values
             yerr = [y - y * 2 ** -std_octaves, y * 2 ** std_octaves - y]
-        ax.errorbar(x, y, yerr=yerr, marker="o", color=style.CATEGORICAL[i], capsize=2,
+        ax.errorbar(x, y, yerr=yerr, marker="o", color=style.CATEGORICAL[i % len(style.CATEGORICAL)], capsize=2,
                     label=f"{style.ARM_LABEL.get(facet_value, facet_value)}  (slope {slope:+.2f})")
     ax.set_xscale("log", base=2)
     ax.set_yscale("log", base=2)
@@ -331,7 +358,7 @@ def main():
         print("no results")
         return
     # weight-decay runs (v2_prereq side block) are their own arm, as in umup_mechanism.py
-    wd = pd.to_numeric(df.get("weight_decay", 0.0), errors="coerce").fillna(0.0)
+    wd = pd.to_numeric(df.get("weight_decay", pd.Series(0.0, index=df.index)), errors="coerce").fillna(0.0)
     df.loc[wd > 0, "arm"] = df.loc[wd > 0, "arm"] + "+wd"
     print(f"{len(df)} runs, {int(df['diverged'].sum())} diverged")
     plot_dir = os.path.join(PROJECT_DIR, "plots", a.sweep)

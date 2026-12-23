@@ -21,7 +21,7 @@ import pytest
 import tensorflow as tf
 
 from hpt.model import build_mlp
-from hpt.parametrization import ARMS, get_tensor_rule, layer_shapes
+from hpt.parametrization import get_tensor_rule, layer_shapes
 from hpt.quant import WeightQuantizer, optimal_po2_scale
 
 
@@ -494,10 +494,7 @@ def test_derivations_rules_table_matches_code():
 def test_bitnet_ablation_precisions():
     """bitnet_tern_frozen: beta frozen at the Q1.7-rounded expected |W| at init (does not follow the
     weights); bitnet_bin_noact: no input quantiser; plain bitnet_bin: dynamic beta + input quantiser."""
-    import math
-    import numpy as np
     from hpt.bitnet import BitNetWeightQuantizer, expected_absmean
-    from hpt.model import build_mlp
     model, info = build_mlp("mup", 64, precision="bitnet_tern_frozen", seed=0)
     assert len(model.dense_layers) == 4
     for layer in model.dense_layers:
@@ -610,3 +607,210 @@ def test_fixed_emu_c_kernel_matches_numpy():
     for mode in ("TRN", "RND", "RND_CONV", "TRN_ZERO", "RND_ZERO", "RND_MIN_INF", "RND_INF"):
         np.testing.assert_array_equal(dense_round(x, w, 7, mode),
                                       _round_shift(x[:, :, None] * w[None], 7, mode).sum(1), err_msg=mode)
+
+
+# ---- bug fixes: hpt core ----
+
+def test_resmlp_diag_records_true_layer_inputs():
+    """ResMLP.layer_inputs gives the true input of every dense layer (act of the residual stream,
+    so layer i maps input i to hidden i), and --diag's act_rms uses it; plain MLP keeps act(z_{i-1})."""
+    from hpt.diagnostics import make_diag_step, rms
+    from hpt.model import build_resmlp
+    x = tf.random.normal((256, 16), seed=1)
+    model, _ = build_resmlp("mup", 32, depth=3, precision="fixed4", depth_scaling="sqrt")
+    _, hidden = model(x, return_hidden=True)
+    inputs = model.layer_inputs(x, hidden)
+    assert len(inputs) == len(model.dense_layers) == 5
+    for layer, layer_input, out in zip(model.dense_layers, inputs, hidden):
+        np.testing.assert_array_equal(layer(layer_input).numpy(), out.numpy())
+    # block 2 / readout inputs differ from the old act(z_{i-1}) record
+    assert not np.allclose(inputs[2].numpy(), model._act(hidden[1], 1).numpy())
+    mlp, _ = build_mlp("mup", 32, precision="fixed4")
+    _, mlp_hidden = mlp(x, return_hidden=True)
+    for i, layer_input in enumerate(mlp.layer_inputs(x, mlp_hidden)[1:], start=1):
+        np.testing.assert_array_equal(layer_input.numpy(), mlp._act(mlp_hidden[i - 1], i - 1).numpy())
+    expected = [rms(h.numpy()) for h in inputs]
+    group_list = [(tf.keras.optimizers.Adam(1e-3), 1e-3, model.trainable_variables)]
+    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True)
+    y = tf.constant(np.arange(256) % 5, tf.int64)
+    _, record = make_diag_step(model, group_list, loss_fn, False, 0.0, [])(x, y, tf.constant(1.0))
+    assert [layer_stats["act_rms"] for layer_stats in record["layers"]] == pytest.approx(expected, rel=1e-6)
+
+
+def test_bitnet_live_beta_at_least_one_step():
+    """Live (non-frozen) BitNet beta: the Q1.7-rounded mean|W| is floored at one step 2^-7, so tiny
+    kernels give finite ternary codes; a beta that rounds to >= one step is unchanged."""
+    from hpt.bitnet import BitNetWeightQuantizer
+    tiny = tf.constant([[1e-3, -2e-3], [0.0, 5e-4]])          # mean|W| < 2^-8 rounds to 0
+    for kind in ("tern", "bin"):
+        quantizer = BitNetWeightQuantizer(kind, 7)
+        assert float(quantizer._beta(tiny)) == 2.0 ** -7
+        assert np.all(np.isfinite(quantizer(tiny).numpy())) and np.all(np.isfinite(quantizer.codes(tiny).numpy()))
+    weights = tf.constant(np.random.default_rng(0).normal(0, 0.05, (64, 64)), tf.float32)
+    quantizer = BitNetWeightQuantizer("tern", 7)
+    mean_abs = float(tf.reduce_mean(tf.abs(weights)))
+    assert float(quantizer._beta(weights)) == float(quantizer.beta_q.quantize(tf.constant(mean_abs)))
+    assert float(BitNetWeightQuantizer("tern", None)._beta(tiny)) == pytest.approx(0.875e-3)   # float beta: no floor
+
+
+def test_resmlp_options_passed_through_or_rejected():
+    """build_resmlp honours readout_zero_init, hidden_lr_exp, latent_scale, n_out and the BitNet input
+    quantiser; hpt.train rejects resmlp options that are not implemented."""
+    from hpt.model import build_resmlp
+    from hpt.train import build_model, check_args, parse_args
+    _, info = build_resmlp("mup", 256, depth=2, readout_zero_init=True, hidden_lr_exp=0.5)
+    assert info[-1]["init_std"] == 0.0 and info[1]["lr_mult"] == pytest.approx((64 / 256) ** 0.5)
+    model, _ = build_resmlp("sp", 32, depth=2, precision="fixed4", latent_scale="unit", n_out=1)
+    assert all(layer.kernel_quantizer.s == 1.0 for layer in model.dense_layers)
+    assert all(act_q.s == 1.0 for act_q in model.act_qs) and model(tf.zeros((3, 16))).shape == (3, 1)
+    model, _ = build_resmlp("mup", 32, depth=2, precision="bitnet_tern")
+    assert all(layer.input_quantizer is not None for layer in model.dense_layers)
+    assert all(layer.input_quantizer is None for layer in build_resmlp("mup", 32, precision="fixed4")[0].dense_layers)
+    base = ["--arm", "mup", "--width", "32", "--eta0", "0.01", "--arch", "resmlp", "--precision", "fixed4"]
+    check_args(parse_args(base))
+    for extra in (["--norm", "rms"], ["--no-bias"], ["--range-mode", "calib"], ["--hidden-dims", "64,32"],
+                  ["--save-calib", "x.npz"], ["--precision", "hgq"]):
+        with pytest.raises(ValueError, match="resmlp"):
+            build_model(parse_args(base + extra), 5)
+    model, _ = build_model(parse_args(base + ["--hidden-lr-exp", "0.5", "--depth", "2"]), 5)
+    assert model.dense_layers[1].kernel.lr_mult == pytest.approx((64 / 32) ** 0.5)
+
+
+def test_load_calib_uses_actual_layer_count(tmp_path):
+    """load_calib reads one entry per dense layer: len(--hidden-dims) + 1 for tapered nets."""
+    from hpt.train import load_calib, n_dense_layers, parse_args
+    rng = np.random.default_rng(0)
+    path = tmp_path / "calib.npz"
+    np.savez(path, **{f"{name}_{i}": rng.normal(size=8) for i in range(3) for name in ("kernel", "bias", "acts")})
+    args = parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01", "--precision", "fixed4",
+                       "--hidden-dims", "64,32", "--range-mode", "calib", "--calib-file", str(path)])
+    assert n_dense_layers(args) == 3 and args.depth == 3
+    calib, summary = load_calib(args)
+    assert len(calib) == 3 and summary["file"] == str(path)
+    build_mlp("mup", 64, precision="fixed4", hidden_dims="64,32", calib=calib)
+    assert n_dense_layers(parse_args(["--arm", "mup", "--width", "64", "--eta0", "0.01", "--depth", "5"])) == 6
+
+
+def test_short_run_transition_window_and_coord_check_options(tmp_path):
+    """A run shorter than --tr-window has one transition window starting at step 0 (not negative);
+    coord_check derives its layer columns from --depth and needs an eta0 for arms without a default.
+    Needs the dataset at data/jets_hlf.npz."""
+    import json
+    from hpt.coord_check import eta_per_arm, layer_names
+    from hpt.train import main
+    out = main(["--arm", "mup", "--width", "16", "--eta0", "0.01", "--precision", "fixed4", "--max-steps", "5",
+                "--tr-window", "20", "--threads", "0", "--out-dir", str(tmp_path), "--sweep", "w"])
+    windows = json.load(open(out))["transition_rate"]["windows"]
+    assert list(windows) == ["0"] and len(windows["0"]) == 5
+    assert layer_names(3) == (["input", "hidden 1", "hidden 2", "output (logits)"],
+                              ["input", "hidden", "hidden", "output"])
+    assert len(layer_names(5)[0]) == 6
+    assert eta_per_arm(["mup", "mup_u"], "mup_u=0.02") == {"mup": 1e-2, "mup_u": 0.02}
+    with pytest.raises(ValueError, match="mup_u"):
+        eta_per_arm(["mup", "mup_u"])
+
+
+# ---- bug fixes: HLS ----
+
+class _FakePrecision:
+    """Minimal stand-in for an hls4ml FixedPrecisionType (TRN, WRAP)."""
+    def __init__(self, width, integer, signed=True):
+        self.width, self.integer, self.signed = width, integer, signed
+        self.rounding_mode = self.saturation_mode = None
+
+
+class _FakeVariable:
+    def __init__(self, precision, data=None):
+        self.type = type("T", (), {"precision": precision})()
+        self.data = data
+
+
+class _FakeLayer:
+    """Minimal stand-in for an hls4ml layer, enough for fixed_emu._plan / truncating_products."""
+    def __init__(self, class_name, name, out, weight=None, bias=None, accum=None):
+        self.class_name, self.name, self._out = class_name, name, _FakeVariable(out)
+        self.weights = {"weight": weight, "bias": bias} if weight is not None else {}
+        self.types = {"accum_t": _FakeVariable(accum).type} if accum is not None else {}
+
+    def get_output_variable(self):
+        return self._out
+
+    def get_attr(self, key, default=None):
+        return default
+
+
+def _fake_graph(in_type, w_type, acc_type, n_in=1024, input_first=True):
+    """Fake hls4ml graph Input(n_in) -> Dense(n_in -> 2) with the given (W, I) types."""
+    w = np.full((n_in, 2), 2.0 ** -8)
+    dense = _FakeLayer("Dense", "dense_0", _FakePrecision(*acc_type),
+                       weight=_FakeVariable(_FakePrecision(*w_type), w),
+                       bias=_FakeVariable(_FakePrecision(16, 6), np.zeros(2)), accum=_FakePrecision(*acc_type))
+    layers = [_FakeLayer("InputLayer", "x_in", _FakePrecision(*in_type)), dense]
+    return type("G", (), {"get_layers": lambda self: layers if input_first else layers[1:]})()
+
+
+def test_hls_act_type_requires_power_of_two_range():
+    """the quantised ReLU type is ufixed<b, log2 s> for s = 2^k; any other range raises (was rounded silently)"""
+    from hpt.hls_export import _act_type
+    assert _act_type((4, 1.0)) == "ufixed<4,0,RND_CONV,SAT>"
+    assert _act_type((8, 0.25)) == "ufixed<8,-2,RND_CONV,SAT>"
+    assert _act_type((6, np.float32(4.0))) == "ufixed<6,2,RND_CONV,SAT>"
+    for s in (0.75, 3.0, 1.0 + 1e-9, 0.0, -1.0):
+        with pytest.raises(ValueError, match="not a power of two"):
+            _act_type((4, s))
+
+
+def test_fixed_emu_int64_overflow_guard():
+    """the emulator refuses (OverflowError, before computing) layers whose int64 products or sums could
+    overflow; this project's widest types pass (16-bit inputs x 32-bit 'float' weights at fan_in 1024)."""
+    from hpt.fixed_emu import _check_int64, dense_round, emulate, truncating_products
+    X = np.random.default_rng(0).normal(0, 1, (8, 1024))
+    # fast path (accumulator as fine as x * w): 2^15 * 2^31 * 1024 = 2^56 < 2^62
+    assert emulate(_fake_graph((16, 6), (32, 1), (62, 21)), X).shape == (8, 2)
+    # fast path: 2^31 * 2^31 * 1024 = 2^72 -> refused
+    with pytest.raises(OverflowError, match="dense_0"):
+        emulate(_fake_graph((32, 16), (32, 1), (62, 15)), X)
+    # slow path (products rounded by 27 bits): the products themselves fit, the rounded sums too
+    assert truncating_products(_fake_graph((32, 16), (32, 1), (40, 20))) == 2048
+    emulate(_fake_graph((32, 16), (32, 1), (40, 20)), X)
+    # slow path: a single product 2^32 * 2^32 = 2^64 overflows int64 -> refused
+    with pytest.raises(OverflowError, match="dense_0"):
+        emulate(_fake_graph((33, 16), (33, 2), (40, 20)), X)
+    # the bounds: products < 2^63, (shifted) sums < 2^62
+    _check_int64(2 ** 31, 2 ** 31 - 1, 1, 0, "ok")
+    with pytest.raises(OverflowError):
+        _check_int64(2 ** 31, 2 ** 31, 1, 0, "sum")
+    with pytest.raises(OverflowError):
+        _check_int64(2 ** 20, 2 ** 20, 2 ** 22, 0, "fan_in")
+    with pytest.raises(OverflowError):
+        _check_int64(2 ** 10, 2 ** 10, 1, -42, "left shift")
+    _check_int64(2 ** 32, 2 ** 30, 2 ** 10, 20, "rounded")
+    # dense_round (C kernel) called directly checks the values present
+    with pytest.raises(OverflowError, match="dense_round"):
+        dense_round(np.full((2, 3), 2 ** 40), np.full((3, 2), 2 ** 30), 5, "TRN")
+
+
+def test_fixed_emu_requires_input_first_layer():
+    """a graph not starting with its Input layer raises a clear ValueError (was a TypeError on None)"""
+    from hpt.fixed_emu import emulate, truncating_products
+    graph = _fake_graph((16, 6), (8, 1), (32, 8), n_in=4, input_first=False)
+    with pytest.raises(ValueError, match="Input layer"):
+        truncating_products(graph)
+    with pytest.raises(ValueError, match="Input layer"):
+        emulate(graph, np.zeros((2, 4)))
+    assert truncating_products(_fake_graph((16, 6), (8, 1), (32, 8), n_in=4)) == 0
+
+
+def test_hls_hgq_proxy_warns_on_nonpo2_multiplier():
+    """hgq_proxy keeps folding non-power-of-two multipliers approximately, but records and warns
+    (u-muP hidden layers at width 64: sqrt(2/64) = 0.1768)"""
+    pytest.importorskip("HGQ")
+    from hpt.hls_export import hgq_proxy
+    model, _ = _hgq("umup", 64)
+    X = np.random.default_rng(0).normal(0, 1, (256, 16)).astype(np.float32)
+    with pytest.warns(UserWarning, match="non-power-of-two multiplier 0.176777") as record:
+        _, notes = hgq_proxy(model, X)
+    assert notes["nonpo2_multiplier"] == ["dense_1_hidden", "dense_2_hidden"]
+    assert notes["folded"] == ["dense_0_input", "dense_1_hidden", "dense_2_hidden", "dense_3_output"]
+    messages = [str(w.message) for w in record if "hgq_proxy" in str(w.message)]
+    assert len(messages) == 2 and all(name in " ".join(messages) for name in notes["nonpo2_multiplier"])

@@ -8,13 +8,15 @@ Pipeline position: after the training sweeps of sweeps/make_hls.py have finished
 submitted like the other sweeps (condor/), and analysis/hls_degradation.py reads the results.
 Evaluations are packed into chunks of at most CHUNK_BUDGET_S estimated seconds (first-fit decreasing on
 est_cost); each chunk becomes one condor job whose job flavour is chosen from its estimated duration.
+Like make_sweep.write_jobs, it refuses to rewrite the chunks while condor has queued jobs of
+hls_eval_<sweep> (override: HPT_FORCE_REWRITE=1).
 """
 import json
 import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from sweeps.make_sweep import CHUNK_BUDGET_S, FLAVOUR, PROJECT  # noqa: E402
+from sweeps.make_sweep import CHUNK_BUDGET_S, FLAVOUR, PROJECT, check_not_queued  # noqa: E402
 
 N_TEST = 166000
 N_POLICIES = 9                       # auto, standard, default16, scan12..24 (exact apart)
@@ -86,6 +88,7 @@ def main(sweeps):
             else:
                 chunks.append([cost, [line]])
         name = f"hls_eval_{sweep}"
+        check_not_queued(name)                        # queued jobs would read the rewritten chunks
         chunk_dir = os.path.join(PROJECT, "sweeps", "chunks", name)
         os.makedirs(chunk_dir, exist_ok=True)
         for f in os.listdir(chunk_dir):               # drop stale chunks of a previous call

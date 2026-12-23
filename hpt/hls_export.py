@@ -38,7 +38,8 @@ are exported in two modes: "fixed" (rounded to the layer's weight bits + the int
 RND_CONV) and "float" (32-bit weights, the upper bound).
 
 HGQ models are exported through HGQ's proxy model (types defined by the learned bit-widths), with
-power-of-two multipliers folded into the kernels (kernel *= m, kq.fbw -= log2 m).
+power-of-two multipliers folded into the kernels (kernel *= m, kq.fbw -= log2 m); non-power-of-two
+multipliers are folded approximately (fbw -= round(log2 m)), recorded and warned about.
 BitNet follows the fastml benchmark's HLS path (scripts/synthesize_bitnet_hls4ml_patched.py): the
 per-sample absmax input quantiser is dropped and the folded weights beta * m * {-1, 0, +1} run on
 fixed-point inputs (standard policy: input ap_fixed<19,9,AP_RND,AP_SAT>, accumulators / results with
@@ -48,6 +49,7 @@ the benchmark's patched BitDense (which only saves resources).
 import json
 import math
 import os
+import warnings
 from dataclasses import replace
 
 import numpy as np
@@ -196,9 +198,18 @@ def keras_twin(layers, n_in=16):
 
 def _act_type(act):
     """hls4ml type of a QKeras quantized_relu with `bits` bits and range s (a power of two):
-    ufixed<bits, log2 s>, rounded half-to-even and saturating like QKeras."""
+    ufixed<bits, log2 s>, rounded half-to-even and saturating like QKeras.
+
+    Raises ValueError if s is not a positive power of two: no ufixed type has that range, and rounding
+    log2 s would silently give a ReLU of the wrong range (hpt's activation scales are always powers of
+    two: 1.0 or optimal_po2_scale).
+    """
     bits, s = act
-    return f"ufixed<{bits},{int(round(math.log2(s)))},RND_CONV,SAT>"
+    s = float(s)
+    if not (s > 0 and math.isfinite(s) and math.frexp(s)[0] == 0.5):     # mantissa 1/2 <=> s = 2^k
+        raise ValueError(f"quantised ReLU range s = {s!r} is not a power of two: no exact hls4ml type "
+                         f"ufixed<{bits}, log2 s> exists")
+    return f"ufixed<{bits},{math.frexp(s)[1] - 1},RND_CONV,SAT>"
 
 
 def _int_bits(max_abs):
@@ -315,9 +326,14 @@ def hgq_proxy(model, X_calib):
 
     HGQ's proxy converter only knows HDense (y = x @ Q(W) + b), while hpt's ScaledHDense computes
     m * (x @ Q(W)) + b. For m = 2^k, m * Q(W) is Q'(m * W) where Q' has k fewer fractional bits (the
-    quantisation grid scales with the kernel), so the multiplier is folded exactly. Non-power-of-two
-    multipliers are folded the same way but are then only approximate: they are listed in
-    notes["nonpo2_multiplier"].
+    quantisation grid scales with the kernel), so the multiplier is folded exactly.
+
+    Non-power-of-two multipliers (e.g. u-muP's hidden sqrt(2 / fan_in) at fan_in = 4^k) are folded
+    the same way, kernel *= m and fractional bits -= round(log2 m), and are then only APPROXIMATE: the folded
+    kernel is re-quantised on the grid 2^round(log2 m) * LSB instead of m * LSB, so the proxy (and
+    the HLS model) differs from the trained model by that weight rounding. This is deliberate (the
+    study-6 results were produced this way and depend on it); each such layer is listed in
+    notes["nonpo2_multiplier"] and announced with a UserWarning naming the layer and multiplier.
 
     NOTE: modifies `model` in place (kernels, bit-widths, rule and layer class); run the Python
     predictions before calling this.
@@ -339,6 +355,9 @@ def hgq_proxy(model, X_calib):
         log2_m = math.log2(multiplier)
         if abs(log2_m - round(log2_m)) > 1e-9:
             notes["nonpo2_multiplier"].append(dense.name)
+            warnings.warn(f"hgq_proxy: layer {dense.name}: non-power-of-two multiplier {multiplier:.6g} "
+                          f"folded approximately (kernel *= m, fractional bits {-round(log2_m):+d}): the "
+                          f"proxy's weights are re-quantised, not exactly m * Q(W)", stacklevel=2)
         dense.kernel.assign(dense.kernel * multiplier)
         dense.kq.fbw.assign(dense.kq.fbw - round(log2_m))      # fractional bits of the folded kernel
         dense.rule = replace(dense.rule, multiplier=1.0)

@@ -4,9 +4,10 @@ BitLinear (precision "bitnet_bin"):     W_q = sign(W - mean W) * beta,          
 BitLinear158b (precision "bitnet_tern"): W_q = clip(round(W / beta), -1, 1) * beta, beta = mean|W|
 Every layer's *input* is quantised per sample (absmax, b bits): x_q = round(x*g).clip / g with
 g = Q_b / max|x|, Q_b = 2^(b-1) - 1. With frac_bits set (benchmark: 7), beta and the bias are
-rounded to the Q1.frac_bits grid ("fixed" beta_quant, the benchmark default). All roles (input,
-hidden, output) are BitLinear, as in the benchmark's DenseMLP. Straight-through estimators
-everywhere (identity gradient, as `w + (q(w) - w).detach()` in torch).
+rounded to the Q1.frac_bits grid ("fixed" beta_quant, the benchmark default); the rounded beta is
+kept at >= one step 2^-frac_bits (hpt guard: a mean|W| below half a step would round to 0). All
+roles (input, hidden, output) are BitLinear, as in the benchmark's DenseMLP. Straight-through
+estimators everywhere (identity gradient, as `w + (q(w) - w).detach()` in torch).
 
 In hpt the layer is y = multiplier * (Q_in(x) @ Q_w(W)) + Q_b(b), so muP/u-muP multipliers and LR
 rules apply unchanged. Note: beta = mean|W| follows the stored scale, so there is no frozen grid
@@ -82,11 +83,16 @@ class BitNetWeightQuantizer:
     def _beta(self, w):
         """Scale of the codes: the frozen constant, or mean|W| (Q1.f-rounded if frac_bits is set).
 
+        The Q1.f-rounded beta is at least one step (as the frozen beta): mean|W| < 2^-(f+1) would
+        otherwise round to 0 and the ternary codes round(W / beta) would divide by zero. This
+        floor leaves every beta that rounds to >= one step unchanged.
         Also used by hpt.diagnostics and tests/test_bitnet.py (hence a stable name)."""
         if self.frozen_beta is not None:
             return tf.constant(self.frozen_beta, w.dtype)
         beta = tf.maximum(tf.reduce_mean(tf.abs(w)), EPS)
-        return self.beta_q.quantize(beta) if self.beta_q is not None else beta
+        if self.beta_q is None:
+            return beta
+        return tf.maximum(self.beta_q.quantize(beta), self.beta_q.s)
 
     def _codes(self, w):
         """(codes in {-1, 1} or {-1, 0, 1}, beta). Binary codes compare with the tensor mean."""

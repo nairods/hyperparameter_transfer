@@ -12,7 +12,8 @@ Inputs
     results/<sweep>/*.json (read through analysis.analyze.collect; tagged runs are ignored)
 Outputs
     sweeps/<sweep>.args + chunks (via make_sweep.write_jobs). Note that this overwrites the args
-    file / chunk directory of the original sweep of the same name.
+    file / chunk directory of the original sweep of the same name; like make_sweep.py it refuses to
+    do so while condor_q shows jobs of that sweep (override: --force or HPT_FORCE_REWRITE=1).
 
 Usage
     python sweeps/make_extra_seeds.py phase2_fixed --seeds 2,3 --half-steps 4
@@ -77,11 +78,15 @@ def main():
     parser.add_argument("--precisions", default=None, help="comma-separated filter, e.g. fixed8,fixed4")
     parser.add_argument("--version", default=None, choices=["v1", "v2"],
                         help="training settings of the sweep (default: v2 if the sweep name starts with v2_)")
+    parser.add_argument("--force", action="store_true",
+                        help="rewrite the job lists even if condor_q shows queued / running jobs of the "
+                             "sweep (same as HPT_FORCE_REWRITE=1)")
     args = parser.parse_args()
     version = args.version or ("v2" if args.sweep.startswith("v2_") else "v1")
     seeds = [int(s) for s in args.seeds.split(",")]
     precisions = args.precisions.split(",") if args.precisions else None
-    write_jobs(args.sweep, list(runs(args.sweep, seeds, args.half_steps, precisions, version=version)))
+    write_jobs(args.sweep, list(runs(args.sweep, seeds, args.half_steps, precisions, version=version)),
+               force=args.force)
 
 
 if __name__ == "__main__":

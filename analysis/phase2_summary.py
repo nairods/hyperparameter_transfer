@@ -7,7 +7,8 @@ how often do the quantised hidden weights flip at each width's optimal LR?
 2. Hidden-layer transition rate (fraction of quantised weights changing per step) vs width,
    measured at each width's own optimal LR (nearest grid point).
 
-Sweeps: --sweep (default phase2_fixed; comma-separated sweeps are merged) and --fp32 (default phase1_fp32).
+Sweeps: --sweep (default phase2_fixed; comma-separated sweeps are merged) and --fp32 (default phase1_fp32;
+only its precision "fp32" runs are used).
 Outputs (plots/<name>/, default plots/<sweep>/):
   optimum_all.csv, summary_eta_star_vs_width.png, summary_transition_rate_vs_width.png
 The table of eta* slopes (log2 eta* vs log2 D) per setting and arm is printed.
@@ -63,6 +64,7 @@ def main():
     if args.precisions:
         df = df[df.precision.isin(args.precisions.split(","))]
     fp32_runs = collect(args.fp32)
+    fp32_runs = fp32_runs[fp32_runs.precision == "fp32"]   # e.g. phase5_small_width also has quantised runs
     arms = [x for x in style.ARM_ORDER if x in set(df.arm)]
     keys = ["arm", "width", "precision", "scale_mode"]
     opt = optimum_table(df, keys)
@@ -79,7 +81,7 @@ def main():
         for col_idx, mode in enumerate(modes):
             ax = axes[row_idx, col_idx]
             for arm in arms:
-                color = style.CATEGORICAL[style.ARM_ORDER.index(arm)]
+                color = style.arm_color(arm)
                 fp32_optima = opt_fp32[opt_fp32.arm == arm].sort_values("width")
                 ax.plot(fp32_optima.width, fp32_optima.eta_star, ls="--", lw=1.2, color=color, alpha=0.6)
                 optima = opt[(opt.arm == arm) & (opt.precision == prec) & (opt.scale_mode == mode)]
@@ -132,7 +134,7 @@ def main():
                 runs = at_opt[(at_opt.arm == arm) & (at_opt.precision == prec) & (at_opt.scale_mode == mode)]
                 per_width = runs.groupby("width")["tr_hidden_mid"].mean()
                 ax.plot(per_width.index, per_width.values, marker="o",
-                        color=style.CATEGORICAL[style.ARM_ORDER.index(arm)], label=style.ARM_LABEL[arm])
+                        color=style.arm_color(arm), label=style.ARM_LABEL[arm])
             ax.set_xscale("log", base=2)
             ax.set_yscale("log")
             ax.set_title(f"{prec}, scale mode '{mode}'")

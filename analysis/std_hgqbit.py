@@ -18,54 +18,80 @@ Outputs (plots/<sweep>/), per group <name> (e.g. a precision, or precision_betav
   beta_transfer.csv                                 (HGQ) loss, mean kernel bits and BOPs at the best grid LR
   summary.json                                      slopes of log2 eta* vs log2 D, and other headline numbers
 
-Reference FP32 sweeps are read from the summary CSVs (results/<sweep>.csv) of this checkout, or of
---ref-root (e.g. the main checkout). Reuses fit/plot helpers from analysis.analyze; the loader is
-separate so that analyze.collect's columns stay untouched.
+Reference FP32 sweeps are read from this checkout, or else from --ref-root (e.g. the main checkout;
+read-only), with the same raw-JSON / summary-CSV rule as load(). Reuses fit/plot helpers from
+analysis.analyze; the loader is separate so that analyze.collect's columns stay untouched.
 """
 import argparse
 import glob
 import json
 import math
 import os
+import sys
 
 import numpy as np
 import pandas as pd
 
-from .analyze import (CFG_COLS, PROJECT_DIR, arm_label, optimum_table, plot_curves, plot_optimum,
-                      transfer_degradation)
+from .analyze import (CACHE_VERSION, CFG_COLS, PROJECT_DIR, arm_label, optimum_table, plot_curves,
+                      plot_optimum, transfer_degradation)
 
 EXTRA_CFG = ["hidden_dims", "task", "schedule", "hgq_beta", "hgq_beta_exp", "hgq_bw_lr_mult", "hidden_lr_exp"]
 SIDE_CACHE_VERSION = "side1"
+# load() defaults for the side-project options that older runs predate
+EXTRA_DEFAULTS = {"hidden_dims": "", "task": "multiclass", "schedule": "warmup_cosine", "hgq_beta": 3e-6,
+                  "hgq_beta_exp": 0.0, "hidden_lr_exp": 1.0}
 # arm -> sweep holding its FP32 reference (for the precision ratio eta*(quantised) / eta*(FP32))
 FP32_REFS = {"sp": "v2_phase1_fp32", "mup": "v2_phase1_fp32", "umup": "v2_phase1_fp32",
              "std_torch": "std_fp32", "std_glorot": "std_fp32", "std_lecun": "std_fp32"}
 
 
-def load(sweep, root=PROJECT_DIR):
+def load(sweep, root=PROJECT_DIR, write_cache=True, reference=False):
     """One row per run, analyze.collect's columns plus the side-project options and HGQ stats.
 
     Extra columns: EXTRA_CFG (with defaults for runs that predate an option), best_val_auc,
     kernel_bits_mean (HGQ: mean learned kernel bit-width at the end), final_bops, wq_zero_frac (mean
     fraction of quantised weights that are zero, over layers). best_val_loss / final_val_loss /
-    final_val_acc are NaN for diverged runs. The table is cached in <root>/results/<sweep>.csv.
+    final_val_acc are NaN for diverged runs. The table is cached in <root>/results/<sweep>.csv
+    (unless write_cache is False).
+
+    Source, as in analyze.collect: the raw JSONs in <root>/results/<sweep>/, unless the CSV is newer
+    and was written by this loader (SIDE_CACHE_VERSION) or, with reference=True (a read-only reference
+    checkout), by analyze.collect (CACHE_VERSION). Without the raw JSONs (a fresh clone) the CSV is
+    used in any case: silently if it has one of those two versions, otherwise with a warning on stderr
+    and with its missing CFG_COLS / EXTRA_CFG columns added (EXTRA_DEFAULTS, else NaN).
+    FileNotFoundError if there is neither.
     """
     res_dir = os.path.join(root, "results", sweep)
     cache = os.path.join(root, "results", f"{sweep}.csv")
-    if os.path.exists(cache) and (not os.path.isdir(res_dir)
-                                  or os.path.getmtime(cache) > os.path.getmtime(res_dir)):
+    have_raw = os.path.isdir(res_dir)
+    if os.path.exists(cache) and (not have_raw or os.path.getmtime(cache) > os.path.getmtime(res_dir)):
         df = pd.read_csv(cache, low_memory=False)
-        # without raw JSONs the CSV is all there is (whatever its version); otherwise it must be ours
-        if not os.path.isdir(res_dir) or ("_cache_v" in df and (df["_cache_v"].astype(str) == SIDE_CACHE_VERSION).all()):
+        versions = set(df["_cache_v"].astype(str)) if "_cache_v" in df else set()
+        accepted = {SIDE_CACHE_VERSION}
+        if reference or not have_raw:
+            accepted.add(str(CACHE_VERSION))
+        if not have_raw and not (versions and versions <= accepted):
+            # without raw JSONs the CSV is all there is
+            print(f"warning: {cache} has cache version {', '.join(sorted(versions)) or 'none'} (this loader "
+                  f"writes {SIDE_CACHE_VERSION}) and {res_dir} is absent: using it as is, missing columns "
+                  f"are filled with defaults / NaN", file=sys.stderr)
+            for col in CFG_COLS + EXTRA_CFG:
+                if col not in df:
+                    df[col] = EXTRA_DEFAULTS.get(col, np.nan)
+            versions = accepted
+        if versions and versions <= accepted:
             df["tag"] = df["tag"].fillna("") if "tag" in df else ""
             return df
+    if not have_raw:
+        raise FileNotFoundError(f"neither {res_dir} (raw run JSONs) nor {cache} (summary CSV) exists")
     rows = []
     for path in glob.glob(os.path.join(res_dir, "*.json")):
-        run = json.load(open(path))
+        with open(path) as fh:
+            run = json.load(fh)
         cfg = run["config"]
         row = {k: cfg.get(k) for k in CFG_COLS + EXTRA_CFG}
         row["arm"] = arm_label(cfg)
-        for key, default in (("hidden_dims", ""), ("task", "multiclass"), ("schedule", "warmup_cosine"),
-                             ("hgq_beta", 3e-6), ("hgq_beta_exp", 0.0), ("hidden_lr_exp", 1.0), ("tag", "")):
+        for key, default in (*EXTRA_DEFAULTS.items(), ("tag", "")):
             row[key] = row.get(key) if row.get(key) is not None else default
         row.update({k: run.get(k) for k in ("final_val_loss", "final_val_acc", "best_val_loss",
                                             "best_val_acc", "init_val_loss", "diverged", "wall_time_s",
@@ -88,19 +114,26 @@ def load(sweep, root=PROJECT_DIR):
         df.loc[bad, ["final_val_loss", "final_val_acc"]] = np.nan
         df = df.sort_values(["arm", "precision", "width", "eta0", "seed"]).reset_index(drop=True)
         df["_cache_v"] = SIDE_CACHE_VERSION
-        df.to_csv(cache, index=False)
+        if write_cache:
+            df.to_csv(cache, index=False)
     return df
 
 
 def load_ref(sweep, ref_root):
-    """FP32 reference sweep: summary CSV here, else in ref_root (read-only)."""
+    """Reference sweep (FP32 eta*): load() from this checkout if it has results/<sweep>/ or
+    results/<sweep>.csv, else from ref_root. ref_root is read-only: no cache is written there, and its
+    up-to-date summary CSV is used as written by either loader (load(..., reference=True)).
+
+    Raises FileNotFoundError if neither checkout has the sweep.
+    """
     for root in (PROJECT_DIR, ref_root):
         if root and (os.path.isdir(os.path.join(root, "results", sweep))
                      or os.path.exists(os.path.join(root, "results", f"{sweep}.csv"))):
             if root == PROJECT_DIR:
                 return load(sweep, root)
-            return pd.read_csv(os.path.join(root, "results", f"{sweep}.csv"), low_memory=False)
-    return pd.DataFrame()
+            return load(sweep, root, write_cache=False, reference=True)
+    raise FileNotFoundError(f"reference sweep {sweep}: no results/{sweep}/ or results/{sweep}.csv in "
+                            f"{PROJECT_DIR} or --ref-root {ref_root}")
 
 
 def beta_variant(df):
@@ -185,7 +218,11 @@ def main():
         # FP32 eta* per (arm, width) of the matching reference sweep, for the precision ratio
         fp32_optima = {}
         for arm, ref_sweep in FP32_REFS.items():
-            ref = load_ref(ref_sweep, args.ref_root)
+            try:
+                ref = load_ref(ref_sweep, args.ref_root)
+            except FileNotFoundError as err:
+                print(f"no FP32 reference for {arm}: {err}")
+                continue
             if len(ref):
                 ref = ref[(ref["arm"] == arm) & ref["width"].isin(df["width"].unique())]
                 if len(ref):

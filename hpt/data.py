@@ -14,6 +14,8 @@ import numpy as np
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_PATH = os.path.join(PROJECT_DIR, "data", "jets_hlf.npz")
+# label order of the saved file (documentation only): prepare() derives the classes from the data
+# (sorted names), and the file's "classes" array, not this list, is what hpt.train reads
 CLASSES = ["g", "q", "t", "w", "z"]
 
 
