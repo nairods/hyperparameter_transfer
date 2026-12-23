@@ -770,6 +770,89 @@ For u-μP, apply the Q1.7 rounding to the effective scale (multiplier × β) ins
 
 ![](plots/bitnet_ablation/eta_star.png)
 
+### Python vs HLS: does the parametrisation change deployment? (study 6, `hls_*`)
+**Question.** A model trained with μP or u-μP has different weight and activation ranges than an SP / QKeras model. Does it survive conversion to fixed-point HLS as well? And does that depend on width, or on using the tuned vs the transferred LR?
+
+**Setup.** Pipeline and policies: [docs/hls_pipeline.md](docs/hls_pipeline.md); analysis: `python -m analysis.hls_degradation`.
+- **Models:** 1257 trained models from three sweeps. 13032 (model, policy) evaluations, 2–3 seeds per configuration.
+  - `hls_width`: the project MLP at D = 32–1024, each arm at its tuned η\*(D) and at the transferred η\*(64);
+  - `hls_bench_lr`: the fastml benchmark architecture, with an LR scan at D = 64;
+  - `hls_bench`: the benchmark architecture at D = 32 / 128, trained at η\*(64).
+- **Conversion:** each model was converted with hls4ml 1.2 and run bit-accurately (emulator checked against hls4ml's compiled C++). Python and HLS logits are compared on the same test events.
+- **Metrics:**
+  - disagreement = 1 − class agreement;
+  - ΔAUC = AUC(HLS) − AUC(Python);
+  - the benchmark's **physics gate**: |ΔAUC| ≤ 0.005 and agreement ≥ 0.99.
+- **Precision policies:**
+  - `standard`: the benchmark's QKeras workflow (exact weight types, hls4ml-inferred accumulators, 24-bit results);
+  - `auto`: hls4ml's default, with 16-bit results;
+  - `default16`: the naive `fixed<16,6>` everywhere;
+  - `scan<W>`: per-layer accumulators of W bits, sized from the profiled range.
+- **Excluded models** (both are listed in `models.csv`):
+  - 18 `hls_bench` u-μP models trained at the first, superseded η\*(64) = 0.016, which was at the edge of the LR grid;
+  - the two seeds of the QKeras workflow at fixed4, D = 1024. They trained into a constant predictor (loss ln 5), so Python and HLS trivially agree.
+
+**The export itself is exact.**
+- Under the `exact` policy (64-bit types) every FP32, fixed4 and fixed8 model gives identical Python and HLS predictions.
+- BitNet differs by 0.4–0.5% on average (max 1.4%), even under `exact`. That is the cost of dropping the per-sample absmax input quantiser, as the benchmark's BitNet export does. It is the floor for every BitNet number below.
+
+Disagreement (%) at D = 64 → D = 1024, `hls_width`, weights rounded to the layer type, seed mean over both LR choices; **bold** = fails the gate in at least one seed:
+
+| precision | arm | `standard` | `auto` | `default16` |
+|---|---|---|---|---|
+| FP32 | SP | 0.11 → 0.15 | 0.20 → 0.57 | 1.1 → **23** |
+| FP32 | μP | 0.11 → 0.31 | 0.20 → **1.1** | 1.1 → **7.9** |
+| FP32 | u-μP | 0.11 → 0.33 | **8.0 → 9.0** | **53 → 54** |
+| fixed8 | SP / μP | 0.17 → 0.16 / 0.12 | same as `standard` | 0.74 → **3.4** / **1.8** |
+| fixed8 | u-μP | 0.16 → 0.09 | same as `standard` | 0.47 → **2.9** |
+| fixed4 | SP / μP | 0.21 → 0.34 / 0.28 | same as `standard` | **1.1 → 8.0** / **1.1** → 0.74 |
+| fixed4 | u-μP | **1.2** → 0.47 | same as `standard` | **1.7 → 1.9** |
+| BitNet ternary | SP / PyTorch / μP | 0.39 → 0.63 / 0.58 / 0.48 | same as `standard` | 0.5 → **3.3** / **4.5** / **3.1** |
+| BitNet ternary | u-μP | 0.28 → 0.31 | **20 → 47** | **15 → 49** |
+| BitNet binary | SP / PyTorch / μP | 0.43 → 0.60 / 0.60 / 0.49 | 0.43 → 0.66 / 0.71 / **1.2** | 0.7 → **4.6** / **8.4** / **7.1** |
+| BitNet binary | u-μP | 0.26 → 0.29 | **26 → 66** | **21 → 36** |
+
+Notes on the table:
+- For fixed4 and fixed8 (and BitNet ternary), `auto` and `standard` produce identical hardware.
+- The fixed4 auto_po2 variant behaves like fixed4: `standard` 0.19 → 0.34%, and u-μP fails at D = 64 with 1.6%.
+- The QKeras workflow matches SP: fixed8 0.14 → 0.11% under `standard`, **3.5%** under `default16`.
+
+![](plots/hls_degradation/width_disagreement_default16.png)
+
+**Findings**
+- **With the benchmark's workflow (`standard`), μP and SP deploy as well as the QKeras workflow at every width.** All SP, μP and PyTorch-default models pass the gate, at both the tuned and the transferred LR. Disagreement grows only mildly with width, e.g. FP32 μP 0.11% → 0.31%.
+  - On the benchmark architecture (`hls_bench`, D = 32 / 128) every SP and μP model passes, at ≤ 0.1% disagreement.
+  - So choosing μP for LR transfer costs nothing at deployment.
+- **u-μP is the exception, for two separate reasons:**
+  1. **Range (FP32, BitNet).** Trained u-μP networks have 3–6× larger hidden pre-activations than the other arms.
+     - Largest |z|, FP32: 245–436 vs 54–150. BitNet: up to 544 vs ≤ 114.
+     - `fixed<16,6>` holds ±32. Under `default16`, 22–35% of u-μP's values at D = 1024 wrap around (largest out-of-range fraction of any layer).
+     - Other arms: 0–3% in BitNet, 1–7% for SP / μP in fixed4 / fixed8, 12–19% for QKeras and for FP32 SP.
+     - hls4ml's own `auto` policy also fails u-μP in FP32 (8–9%) and in BitNet (20–66%).
+     - On the benchmark architecture, u-μP FP32 fails `auto` with 4–8% and `default16` with 32–48%.
+  2. **Irrational multipliers (fixed4).** u-μP's hidden multiplier √(2/fan_in) is not a power of two when fan_in = 4^k (D = 64, 256, 1024). Folding it into 4-bit weights forces a rounding.
+     - The effect is 1.2–1.6% disagreement at D = 64, against 0.2% when the folded weights are kept in 32 bits (`umup_fixed_vs_float.png`).
+     - It passes at 1024 only because more weights average the error out.
+     - HGQ shows the same pattern. The HGQ proxy folds the multiplier approximately into the kernel, and u-μP disagrees by 6–8% at exactly D = 64, 256 and 1024, against ≈ 0.01% at the other widths and for every other arm.
+  - In `standard`, u-μP passes elsewhere because the result types are wide enough. It is still the arm needing the most care.
+- **The naive `default16` workflow fails for every arm at large width (D ≥ 512), and in FP32 already at D ≥ 128.** Accumulators overflow, and for FP32 the weights are additionally post-training-quantised.
+  - The transferred SP LR makes this worse: FP32 SP at D = 1024 gives 36% at η\*(64) vs 9% at η\*(1024), because larger LRs grow the weights.
+  - μP's transferred LR changes nothing.
+  - At fixed4, μP is the only arm passing `default16` reliably at D = 1024 (0.7%; SP 8%).
+- **Accumulator bits needed grow with width** (`min_accum_bits.png`, smallest `scan<W>` that passes):
+  - FP32 and BitNet: 16 bits at D = 32, 20–24 at D = 1024.
+  - QAT fixed4: flat at 18 bits.
+  - FP32 μP and u-μP at D = 1024 fail even at 24 bits. FP32 μP passes only under `standard` (0.31%), whose 24-bit result types `scan<W>` doesn't have; its range is no larger than SP's.
+  - For wide models, size accumulators from the profiled range rather than using a fixed default.
+
+**Recommendation.** For hls4ml deployment:
+- Use the benchmark's `standard` workflow (hls4ml-inferred accumulators, wide result types). With it, μP-trained and transferred-LR models are as safe as the QKeras workflow.
+- Prefer μP over u-μP when the target is fixed-point.
+- If u-μP is used:
+  - profile ranges and size the result types from them;
+  - for 4-bit weights, round the multiplier to a power of two (or use fan_in ≠ 4^k).
+- Neither u-μP fix has been tested here.
+
 ---
 
 ## Baseline: published performance on this dataset

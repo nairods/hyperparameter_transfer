@@ -15,11 +15,19 @@ Reads results/hls_eval/<sweep>/*.json (hpt.hls_eval) and writes plots/hls_degrad
   umup_fixed_vs_float.png           u-muP weights rounded to the layer bits vs 32-bit (H2)
   bench_lr.png                      benchmark architecture, D = 64: disagreement vs LR per arm,
                                     benchmark workflows (eta 1e-3) as markers
-  summary.csv, models.csv
+  summary.csv, models.csv, headline.csv
+
+Two kinds of models are left out of every plot and table except models.csv:
+  - superseded hls_bench models, trained at an eta*(64) that a later, extended hls_bench_lr scan
+    replaced (u-muP's first scan ended at its optimum): only models at the current eta*(64) count;
+  - dead models (every hidden pre-activation 0, i.e. a constant predictor): Python and HLS trivially
+    agree, which would read as a perfect export. models.csv marks them with dead = True.
 
 summary.csv: one row per (sweep, precision, scale_mode, arm, latent_scale, lr, policy, weight_mode,
 width) with the seed count and seed means of disagreement / dAUC / dloss, the gate pass fraction and
-the largest out-of-range fraction. models.csv: one row per model (profiled ranges, BitNet twin check).
+the largest out-of-range fraction. models.csv: one row per model (profiled ranges, BitNet twin check,
+dead / superseded flags). headline.csv: hls_width, rounded weights, per (policy, precision, arm,
+width): seed-mean disagreement, worst |dAUC| and gate pass fraction over both LR choices.
 """
 import argparse
 import glob
@@ -62,7 +70,8 @@ def load(sweeps, root=None):
     for sweep in sweeps:
         for path in sorted(glob.glob(os.path.join(root or os.path.join(ROOT, "results", "hls_eval"), sweep,
                                                   "*.json"))):
-            result = json.load(open(path))
+            with open(path) as f:
+                result = json.load(f)
             config = result["config"]
             base = {"sweep": sweep, "run_id": result["run_id"], "arm": config["arm"],
                     "precision": config["precision"],
@@ -87,6 +96,41 @@ def load(sweeps, root=None):
                              "nonexact": len(ev.get("nonexact_weights") or []),
                              "emu_rel": ev.get("emu_vs_hls4ml_rel")})
     return pd.DataFrame(rows), pd.DataFrame(models)
+
+
+def current_bench_etas():
+    """{(arm, precision): eta*(64)} that hls_bench is generated from now (None if unavailable)."""
+    try:
+        from sweeps.make_hls import bench_runs
+        _, best_eta = bench_runs()
+    except Exception as e:  # noqa: BLE001
+        print("current hls_bench etas unavailable, keeping every hls_bench model:", e)
+        return None
+    return best_eta
+
+
+def flag_models(models):
+    """Add the `dead` and `superseded` columns to the per-model table (see the module docstring)."""
+    models = models.copy()
+    models["dead"] = models.max_z_hidden.fillna(1.0) == 0
+    models["superseded"] = False
+    best_eta = current_bench_etas()
+    if best_eta is not None:
+        bench = models.sweep == "hls_bench"
+        current = [np.isclose(row.eta0, best_eta.get((row.arm, row.precision), np.nan), rtol=1e-3)
+                   for row in models[bench].itertuples()]
+        models.loc[bench, "superseded"] = ~np.array(current, dtype=bool)
+    return models
+
+
+def headline(df):
+    """hls_width, rounded weights: seed mean disagreement, worst |dAUC|, gate fraction per width."""
+    sel = df[(df.sweep == "hls_width") & df.weight_mode.isin(["fixed", "-"])]
+    keys = ["policy", "precision", "scale_mode", "arm", "latent_scale", "width"]
+    table = sel.groupby(keys).agg(n=("seed", "size"), disagree=("disagree", "mean"),
+                                  max_abs_dauc=("dauc", lambda x: x.abs().max()),
+                                  gate_frac=("gate", "mean")).reset_index()
+    table.to_csv(os.path.join(OUT, "headline.csv"), index=False)
 
 
 def lr_choice(df):
@@ -310,8 +354,15 @@ def main(argv=None):
     bad = df[df.emu_rel.notna() & (df.emu_rel > 1e-6)]
     if len(bad):
         print(f"WARNING: {len(bad)} evaluations where the emulator differs from hls4ml")
-    df["lr"] = lr_choice(df)
+    models = flag_models(models)
     models.to_csv(os.path.join(OUT, "models.csv"), index=False)
+    dropped = models[models.dead | models.superseded]
+    for flag in ("dead", "superseded"):
+        print(f"{int(models[flag].sum())} {flag} models left out:",
+              ", ".join(sorted(models[models[flag]].run_id)) or "-")
+    df = df[~df.run_id.isin(dropped.run_id)].copy()
+    models = models[~models.run_id.isin(dropped.run_id)]
+    df["lr"] = lr_choice(df)
     for pol in ("standard", "default16"):
         width_plots(df, pol, "disagree", "1 - class agreement", True, f"width_disagreement_{pol}.png")
         width_plots(df, pol, "dauc", "ΔAUC (HLS - Python)", False, f"width_dauc_{pol}.png")
@@ -324,6 +375,7 @@ def main(argv=None):
                                    dloss=("dloss", "mean"), gate_frac=("gate", "mean"),
                                    overflow_max=("overflow_max", "max")).reset_index()
     summary.to_csv(os.path.join(OUT, "summary.csv"), index=False)
+    headline(df)
     print(f"{len(df)} evaluations of {df.run_id.nunique()} models -> {OUT}")
 
 
