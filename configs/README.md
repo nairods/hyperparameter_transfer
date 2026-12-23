@@ -49,7 +49,8 @@ omitted. Run `python -m hpt.train --help` for the full list.
    Combinations with `width > max_width_per_arm[arm]` are dropped.
 3. Each combination is crossed with the eta0 grid of its arm:
    `eta0 = center * 2^(k * step)` for integer `k` from `k_min` to `k_max` (`step` defaults to 0.5),
-   rounded to 6 significant digits. With `step: 0.5` neighbouring LRs differ by a factor sqrt(2);
+   rounded to 6 significant digits. `k_min` / `k_max` count grid steps and must be integers (the
+   generator stops with an error otherwise); change `step` for a finer or coarser grid. With `step: 0.5` neighbouring LRs differ by a factor sqrt(2);
    `k_min = -10 .. k_max = 10` spans 21 points, +-5 octaves around `center`. A single fixed LR is
    `{"center": x, "k_min": 0, "k_max": 0}`.
 4. `fixed` is merged into every run; a key that is also in the block's grid takes the grid value.
